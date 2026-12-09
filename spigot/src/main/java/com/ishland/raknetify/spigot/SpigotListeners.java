@@ -32,14 +32,18 @@ import com.ishland.raknetify.common.util.ConsoleMessages;
 
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.DefaultEventLoopGroup;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.FixedRecvByteBufAllocator;
+import io.netty.channel.group.ChannelGroup;
+import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioDatagramChannel;
+import io.netty.util.concurrent.GlobalEventExecutor;
 
 import network.ycc.raknet.server.channel.RakNetServerChannel;
 
@@ -48,6 +52,7 @@ import org.jspecify.annotations.Nullable;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 /** Keeps UDP resources separate from server-owned TCP channels and shuts them down together. */
@@ -68,7 +73,17 @@ final class SpigotListeners implements AutoCloseable {
     private final int portOverride;
 
     /** Bound or pending sockets retained immediately so a failed bind cannot leak a channel. */
-    private final List<Channel> channels = new ArrayList<>();
+    private final ChannelGroup channels =
+            new DefaultChannelGroup(GlobalEventExecutor.INSTANCE, true);
+
+    /** Completed after both loops terminate, even if a socket close failed. */
+    private final CompletableFuture<Void> termination = new CompletableFuture<>();
+
+    /** Only one bind may be initiated for this owner. */
+    private boolean started;
+
+    /** Shutdown is idempotent and excludes later binds. */
+    private boolean closed;
 
     /**
      * Creates isolated loop ownership after the server layout has been validated.
@@ -142,33 +157,42 @@ final class SpigotListeners implements AutoCloseable {
     /**
      * Binds a companion UDP socket for every ordinary IP-based Minecraft TCP listener.
      *
-     * @throws IllegalStateException if no usable listener exists
+     * @return completion of every requested bind
+     * @throws IllegalStateException if no usable listener exists or the owner was already used
      */
-    void bind() {
+    synchronized CompletableFuture<Void> bind() {
+        if (started || closed) {
+            throw new IllegalStateException("UDP listeners already started or closed");
+        }
+        started = true;
+        List<CompletableFuture<Void>> binds = new ArrayList<>();
         for (Channel listener : access.listeners()) {
-            if (listener.localAddress() instanceof InetSocketAddress) {
-                bind(listener);
+            if (listener.isActive()
+                    && listener.localAddress() instanceof InetSocketAddress address) {
+                binds.add(bind(listener, address));
             }
         }
-        if (channels.isEmpty()) {
+        if (binds.isEmpty()) {
             throw new IllegalStateException(ConsoleMessages.text("no_tcp"));
         }
+        return CompletableFuture.allOf(binds.toArray(CompletableFuture<?>[]::new));
     }
 
     /**
      * Copies the original initializer while retaining ownership of the new socket even if binding
      * fails.
      *
-     * @param listener existing TCP listener supplying the bind address and child configuration
+     * @param listener existing TCP listener supplying child configuration
+     * @param original TCP listener's bound address
+     * @return asynchronous result of the UDP bind
      */
-    private void bind(final Channel listener) {
+    private CompletableFuture<Void> bind(final Channel listener, final InetSocketAddress original) {
         ChannelHandler acceptor = ServerAccess.acceptor(listener);
-        InetSocketAddress original = (InetSocketAddress) listener.localAddress();
         InetSocketAddress address =
                 portOverride == 0
                         ? original
                         : new InetSocketAddress(original.getAddress(), portOverride);
-        var future =
+        ChannelFuture future =
                 new ServerBootstrap()
                         .group(transport)
                         .channelFactory(this::newServerChannel)
@@ -176,7 +200,15 @@ final class SpigotListeners implements AutoCloseable {
                         .localAddress(address)
                         .bind();
         channels.add(future.channel());
-        future.syncUninterruptibly();
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        future.addListener(bound -> {
+            if (bound.isSuccess()) {
+                result.complete(null);
+            } else {
+                result.completeExceptionally(bound.cause());
+            }
+        });
+        return result;
     }
 
     /**
@@ -186,6 +218,7 @@ final class SpigotListeners implements AutoCloseable {
      */
     List<InetSocketAddress> localAddresses() {
         return channels.stream()
+                .filter(Channel::isActive)
                 .map(Channel::localAddress)
                 .filter(InetSocketAddress.class::isInstance)
                 .map(InetSocketAddress.class::cast)
@@ -213,20 +246,53 @@ final class SpigotListeners implements AutoCloseable {
         return channel;
     }
 
-    /**
-     * Waits for owned channels to close before terminating their event loops and leaves TCP
-     * untouched.
-     */
+    /** Initiates asynchronous shutdown without waiting on Bukkit or Netty threads. */
     @Override
-    public void close() {
-        for (Channel channel : channels) {
-            channel.close().syncUninterruptibly();
+    public synchronized void close() {
+        if (closed) {
+            return;
         }
-        channels.clear();
-        // Listener close waits for its children. Drain queued work in transport-to-application
-        // order without making the server thread wait for idle time on either private loop.
-        transport.shutdownGracefully(0, 15, TimeUnit.SECONDS).syncUninterruptibly();
-        application.shutdownGracefully(0, 15, TimeUnit.SECONDS).syncUninterruptibly();
+        closed = true;
+        channels.close().addListener(socketsClosed -> stopTransport(socketsClosed.cause()));
+    }
+
+    /**
+     * Stops transport before application so transport can drain application-owned children.
+     *
+     * @param failure socket-close failure, if any
+     */
+    private void stopTransport(final @Nullable Throwable failure) {
+        transport
+                .shutdownGracefully(0, 15, TimeUnit.SECONDS)
+                .addListener(
+                        stopped -> stopApplication(failure == null ? stopped.cause() : failure));
+    }
+
+    /**
+     * Completes termination only after the application loop has stopped.
+     *
+     * @param failure earlier shutdown failure, if any
+     */
+    private void stopApplication(final @Nullable Throwable failure) {
+        application
+                .shutdownGracefully(0, 15, TimeUnit.SECONDS)
+                .addListener(stopped -> {
+                    Throwable cause = failure == null ? stopped.cause() : failure;
+                    if (cause == null) {
+                        termination.complete(null);
+                    } else {
+                        termination.completeExceptionally(cause);
+                    }
+                });
+    }
+
+    /**
+     * Observes socket and event-loop cleanup without altering it.
+     *
+     * @return shutdown completion
+     */
+    CompletableFuture<Void> termination() {
+        return termination;
     }
 
     /**
