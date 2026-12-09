@@ -37,6 +37,9 @@ final class StartupGate {
     /** Identity of the only generation permitted to launch a new listener. */
     private @Nullable Attempt current;
 
+    /** Sequence allocated once per enable, independent of the shared shutdown future. */
+    private long generation;
+
     /** Remains in force even if disable runs again before a new owner is created. */
     private Future<Void> shutdown = ImmediateEventExecutor.INSTANCE.newSucceededFuture(null);
 
@@ -74,7 +77,8 @@ final class StartupGate {
      * @return whether the startup still owns the enable generation
      */
     synchronized boolean isCurrent(final Attempt attempt) {
-        return current == attempt;
+        Attempt active = current;
+        return active != null && active.generation() == attempt.generation();
     }
 
     /**
@@ -83,7 +87,7 @@ final class StartupGate {
      * @return immutable admission token for this enable
      */
     private synchronized Attempt newAttempt() {
-        Attempt attempt = new Attempt(shutdown);
+        Attempt attempt = new Attempt(++generation, shutdown);
         current = attempt;
         return attempt;
     }
@@ -109,9 +113,10 @@ final class StartupGate {
     }
 
     /**
-     * Token for one enable, distinguished by object identity even when the barrier is shared.
+     * Token for one enable, distinguished by its generation even when the barrier is shared.
      *
+     * @param generation sequence number of this enable
      * @param previousShutdown completion of the previous owner's teardown
      */
-    record Attempt(Future<Void> previousShutdown) {}
+    record Attempt(long generation, Future<Void> previousShutdown) {}
 }

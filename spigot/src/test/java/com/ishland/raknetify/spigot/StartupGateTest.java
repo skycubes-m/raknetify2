@@ -94,6 +94,22 @@ class StartupGateTest {
         ticks.removeFirst().run();
     }
 
+    /** A queued callback stays invalid when a new enable shares the same completed barrier. */
+    @Test
+    void queuedStartCannotJoinNewGenerationWithSameBarrier() {
+        StartupGate gate = new StartupGate();
+        Deque<Runnable> ticks = new ArrayDeque<>();
+        List<String> starts = new ArrayList<>();
+        gate.enable(ticks::addLast, ignored -> starts.add("stale"));
+        gate.disable(null);
+        gate.enable(ticks::addLast, ignored -> starts.add("current"));
+
+        ticks.removeFirst().run();
+        assertTrue(starts.isEmpty());
+        ticks.removeFirst().run();
+        assertEquals(List.of("current"), starts);
+    }
+
     /** A failed teardown is surfaced as failure, not as permission to bind again. */
     @Test
     void teardownFailureReachesCurrentGeneration() {
