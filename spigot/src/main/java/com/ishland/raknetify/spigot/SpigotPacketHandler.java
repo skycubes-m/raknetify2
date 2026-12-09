@@ -32,6 +32,7 @@ import com.ishland.raknetify.common.connection.SynchronizationLayer;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import io.netty.util.ReferenceCountUtil;
 
 /**
  * Observes native packets at login and world boundaries while retaining the original packet
@@ -74,8 +75,7 @@ final class SpigotPacketHandler extends ChannelDuplexHandler {
     }
 
     /**
-     * Captures the shared secret before native processing and adapts ciphers only after native
-     * validation.
+     * Omits optional game probes while the world loads and tracks native login and load boundaries.
      *
      * @param ctx context immediately before the native packet listener
      * @param msg decoded Minecraft packet
@@ -83,8 +83,18 @@ final class SpigotPacketHandler extends ChannelDuplexHandler {
      */
     @Override
     public void channelRead(final ChannelHandlerContext ctx, final Object msg) throws Exception {
-        if ("net.minecraft.network.protocol.login.ServerboundKeyPacket"
-                .equals(msg.getClass().getName())) {
+        final String name = msg.getClass().getName();
+        if (play
+                && awaitingPlayerLoaded
+                && "net.minecraft.network.protocol.ping.ServerboundPingRequestPacket"
+                        .equals(name)) {
+            // F3 sends a new probe each tick and does not wait for a reply. Echoing those probes
+            // on the initial ordered lane produces stale samples and adds traffic during terrain
+            // delivery. This is not KeepAlive, and status requests never enter this PLAY branch.
+            ReferenceCountUtil.release(msg);
+            return;
+        }
+        if ("net.minecraft.network.protocol.login.ServerboundKeyPacket".equals(name)) {
             cipher.capture(msg);
         }
         ctx.fireChannelRead(msg);
@@ -92,7 +102,7 @@ final class SpigotPacketHandler extends ChannelDuplexHandler {
         if (awaitingPlayerLoaded
                 && play
                 && "net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket"
-                        .equals(msg.getClass().getName())) {
+                        .equals(name)) {
             awaitingPlayerLoaded = false;
             playerLoaded = true;
             ctx.writeAndFlush(RakNetSimpleMultiChannelCodec.SIGNAL_START_MULTICHANNEL)
