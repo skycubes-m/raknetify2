@@ -37,37 +37,81 @@ public final class RaknetifySpigotPlugin extends JavaPlugin {
     /** Listener and event-loop owner, absent until the server finishes enabling plugins. */
     private @org.jspecify.annotations.Nullable SpigotListeners listeners;
 
+    /** Prevents a new enable binding over a previous owner that is still shutting down. */
+    private final StartupGate startup = new StartupGate();
+
     /**
      * Defers binding until the native TCP listener exists and the server can report its game
      * version.
      */
     @Override
-    public void onEnable() {
+    public synchronized void onEnable() {
         ProtocolMultiChannelMappings.init();
         if (getServer().getPluginManager().isPluginEnabled("voicechat")) {
             SpigotVoice.register(this);
         }
-        getServer().getScheduler().runTask(this, this::startListeners);
+        startup.enable(this::scheduleStartup, this::startListeners);
     }
 
     /**
      * Starts the UDP transport or disables this plugin after closing every partially opened
      * listener.
+     *
+     * @param attempt fenced enable generation and its predecessor's shutdown outcome
      */
-    private void startListeners() {
+    private synchronized void startListeners(final StartupGate.Attempt attempt) {
+        if (!isEnabled() || listeners != null || !startup.isCurrent(attempt)) {
+            return;
+        }
         try {
+            if (!attempt.previousShutdown().isSuccess()) {
+                throw new IllegalStateException(
+                        "Cannot restart RakNet listeners after an unsuccessful shutdown",
+                        attempt.previousShutdown().cause());
+            }
             ServerAccess access = new ServerAccess(getServer());
             SpigotPacketEvents packetEvents =
                     SpigotPacketEvents.load(
                             getServer().getPluginManager().getPlugin("packetevents"));
-            listeners =
+            SpigotListeners owner =
                     new SpigotListeners(
                             access,
                             SpigotListeners.parsePortOverride(
                                     System.getProperty("raknetify.spigot.portOverride")),
                             packetEvents);
-            listeners.bind();
-            for (var address : listeners.localAddresses()) {
+            listeners = owner;
+            owner.bind().addListener(bound -> finishStartup(owner, bound.cause()));
+        } catch (Exception exception) {
+            getLogger().log(Level.SEVERE, ConsoleMessages.text("start_error"), exception);
+            getServer().getPluginManager().disablePlugin(this);
+        }
+    }
+
+    /**
+     * Posts a startup continuation from either the server tick or the previous owner's event loop.
+     *
+     * @param task continuation with its own generation guard
+     */
+    private synchronized void scheduleStartup(final Runnable task) {
+        if (isEnabled()) {
+            StartupScheduler.runNextTick(this, task);
+        }
+    }
+
+    /**
+     * Reports binding only if this startup still owns the plugin's listeners.
+     *
+     * @param owner completed listener owner
+     * @param failure bind failure, if any
+     */
+    private synchronized void finishStartup(
+            final SpigotListeners owner,
+            final @org.jspecify.annotations.Nullable Throwable failure) {
+        if (listeners != owner) {
+            return;
+        }
+        if (failure == null) {
+            for (var address : owner.localAddresses()) {
                 getLogger()
                         .info(
                                 ConsoleMessages.text(
@@ -75,8 +119,26 @@ public final class RaknetifySpigotPlugin extends JavaPlugin {
                                         address.getPort(),
                                         address.getAddress().getHostAddress()));
             }
-        } catch (Exception exception) {
-            getLogger().log(Level.SEVERE, ConsoleMessages.text("start_error"), exception);
+            return;
+        }
+        owner.close();
+        getLogger().log(Level.SEVERE, ConsoleMessages.text("start_error"), failure);
+        // The bind future completes on Netty, never change the Bukkit lifecycle from there.
+        try {
+            StartupScheduler.runNextTick(this, () -> disableIfCurrent(owner));
+        } catch (RuntimeException exception) {
+            // The sockets are already closing, even if server shutdown rejects the callback.
+            getLogger().log(Level.WARNING, ConsoleMessages.text("start_error"), exception);
+        }
+    }
+
+    /**
+     * Disables a failed startup only if no intervening shutdown replaced it.
+     *
+     * @param owner failed startup
+     */
+    private synchronized void disableIfCurrent(final SpigotListeners owner) {
+        if (listeners == owner && isEnabled()) {
             getServer().getPluginManager().disablePlugin(this);
         }
     }
@@ -86,10 +148,12 @@ public final class RaknetifySpigotPlugin extends JavaPlugin {
      * failure.
      */
     @Override
-    public void onDisable() {
-        if (listeners != null) {
-            listeners.close();
-            listeners = null;
+    public synchronized void onDisable() {
+        SpigotListeners owner = listeners;
+        listeners = null;
+        startup.disable(owner == null ? null : owner.termination());
+        if (owner != null) {
+            owner.close();
         }
     }
 }

@@ -48,6 +48,7 @@ import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
@@ -86,16 +87,19 @@ class SpigotListenersTest {
                         new DatagramSocket(new InetSocketAddress(NetUtil.LOCALHOST4, 0))) {
             int udpPort = reservation.getLocalPort();
             InetSocketAddress expected = new InetSocketAddress(NetUtil.LOCALHOST4, udpPort);
-            try (SpigotListeners listeners =
-                    new SpigotListeners(new ServerAccess(new CraftFacade(ports.tcp())), udpPort)) {
+            SpigotListeners listeners =
+                    new SpigotListeners(new ServerAccess(new CraftFacade(ports.tcp())), udpPort);
+            try {
                 reservation.close();
-                listeners.bind();
+                listeners.bind().get(5, TimeUnit.SECONDS);
                 assertEquals(List.of(expected), listeners.localAddresses());
                 assertTrue(ports.tcp().channel().isActive());
                 assertFalse(ports.udp().isClosed());
                 try (DatagramSocket duplicate = new DatagramSocket(null)) {
                     assertThrows(BindException.class, () -> duplicate.bind(expected));
                 }
+            } finally {
+                closeAndWait(listeners);
             }
             assertTrue(ports.tcp().channel().isActive());
             try (DatagramSocket replacement = new DatagramSocket(expected)) {
@@ -117,11 +121,15 @@ class SpigotListenersTest {
         try (PortPair ports = reservePortPair(group);
                 DatagramSocket occupied =
                         new DatagramSocket(new InetSocketAddress(NetUtil.LOCALHOST4, 0))) {
-            try (SpigotListeners listeners =
+            SpigotListeners listeners =
                     new SpigotListeners(
                             new ServerAccess(new CraftFacade(ports.tcp())),
-                            occupied.getLocalPort())) {
-                assertThrows(Exception.class, listeners::bind);
+                            occupied.getLocalPort());
+            try {
+                assertThrows(
+                        ExecutionException.class, () -> listeners.bind().get(5, TimeUnit.SECONDS));
+            } finally {
+                closeAndWait(listeners);
             }
             assertTrue(ports.tcp().channel().isActive());
             assertFalse(ports.udp().isClosed());
@@ -144,16 +152,17 @@ class SpigotListenersTest {
             SpigotListeners listeners = new SpigotListeners(new ServerAccess(new CraftFacade(tcp)));
             try {
                 ports.udp().close();
-                listeners.bind();
+                listeners.bind().get(5, TimeUnit.SECONDS);
                 assertTrue(tcp.channel().isActive());
                 assertTimeout(Duration.ofSeconds(3), listeners::close);
+                listeners.termination().get(5, TimeUnit.SECONDS);
                 assertTrue(tcp.channel().isActive());
                 try (DatagramSocket replacement = new DatagramSocket(null)) {
                     replacement.bind(tcp.channel().localAddress());
                     assertEquals(ports.udpPort(), replacement.getLocalPort());
                 }
             } finally {
-                listeners.close();
+                closeAndWait(listeners);
             }
         } finally {
             group.shutdownGracefully(0, 5, TimeUnit.SECONDS).sync();
@@ -173,16 +182,53 @@ class SpigotListenersTest {
             ChannelFuture tcp = ports.tcp();
             SpigotListeners listeners = new SpigotListeners(new ServerAccess(new CraftFacade(tcp)));
             try {
-                assertThrows(Exception.class, listeners::bind);
-                listeners.close();
+                assertThrows(
+                        ExecutionException.class, () -> listeners.bind().get(5, TimeUnit.SECONDS));
+                closeAndWait(listeners);
                 assertTrue(tcp.channel().isActive());
                 assertFalse(ports.udp().isClosed());
             } finally {
-                listeners.close();
+                closeAndWait(listeners);
             }
         } finally {
             group.shutdownGracefully(0, 5, TimeUnit.SECONDS).sync();
         }
+    }
+
+    /**
+     * Closing without waiting for a bind result releases the socket and both loops.
+     *
+     * @throws Exception if the loopback fixture or cleanup fails
+     */
+    @Test
+    void closingDuringStartupReleasesUdp() throws Exception {
+        NioEventLoopGroup group = new NioEventLoopGroup(1);
+        try (PortPair ports = reservePortPair(group)) {
+            SpigotListeners listeners =
+                    new SpigotListeners(new ServerAccess(new CraftFacade(ports.tcp())));
+            ports.udp().close();
+            var bind = listeners.bind();
+            closeAndWait(listeners);
+            assertTrue(bind.isDone());
+            assertTrue(ports.tcp().channel().isActive());
+            try (DatagramSocket probe = new DatagramSocket(null)) {
+                probe.bind(ports.tcp().channel().localAddress());
+                assertEquals(ports.udpPort(), probe.getLocalPort());
+            }
+        } finally {
+            group.shutdownGracefully(0, 5, TimeUnit.SECONDS).sync();
+        }
+    }
+
+    /**
+     * Awaits asynchronous cleanup on the test thread, never the server thread.
+     *
+     * @param listeners plugin-owned listener group
+     * @throws Exception if shutdown failed or exceeded its test budget
+     */
+    private static void closeAndWait(final SpigotListeners listeners) throws Exception {
+        listeners.close();
+        listeners.termination().get(5, TimeUnit.SECONDS);
     }
 
     /**
