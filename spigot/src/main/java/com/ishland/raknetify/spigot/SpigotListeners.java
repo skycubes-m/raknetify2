@@ -54,7 +54,6 @@ import org.jspecify.annotations.Nullable;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -80,7 +79,7 @@ final class SpigotListeners implements AutoCloseable {
             new DefaultChannelGroup(GlobalEventExecutor.INSTANCE, true);
 
     /** Completed after both loops terminate, even if a socket close failed. */
-    private final CompletableFuture<Void> termination = new CompletableFuture<>();
+    private final Promise<Void> termination = GlobalEventExecutor.INSTANCE.newPromise();
 
     /** Only one bind may be initiated for this owner. */
     private boolean started;
@@ -285,9 +284,9 @@ final class SpigotListeners implements AutoCloseable {
                 .addListener(stopped -> {
                     Throwable cause = failure == null ? stopped.cause() : failure;
                     if (cause == null) {
-                        termination.complete(null);
+                        termination.trySuccess(null);
                     } else {
-                        termination.completeExceptionally(cause);
+                        termination.tryFailure(cause);
                     }
                 });
     }
@@ -297,7 +296,7 @@ final class SpigotListeners implements AutoCloseable {
      *
      * @return shutdown completion
      */
-    CompletableFuture<Void> termination() {
+    Future<Void> termination() {
         return termination;
     }
 
