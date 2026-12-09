@@ -27,6 +27,7 @@ package com.ishland.raknetify.common.connection;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.ishland.raknetify.common.Constants;
 import com.ishland.raknetify.common.connection.multichannel.ModPayloadOrdering;
 
 import io.netty.buffer.ByteBuf;
@@ -38,6 +39,7 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.CorruptedFrameException;
 
 import network.ycc.raknet.frame.FrameData;
+import network.ycc.raknet.packet.FramedPacket;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -544,6 +546,143 @@ class BundleTransportTest {
             assertEquals(0, group.refCnt());
         } finally {
             client.finishAndReleaseAll();
+        }
+    }
+
+    /**
+     * Holds real transport acknowledgements while an optional server promotion is in progress.
+     *
+     * @param expire whether the marker arrives after the bounded promotion deadline
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void serverPromotionKeepsOrderedTerrainMoving(final boolean expire) {
+        var receipts = new Receipts();
+        var codec = new RakNetSimpleMultiChannelCodec(0xfd, true);
+        codec.addHandler((bytes, quiet) -> bytes.getUnsignedByte(bytes.readerIndex()));
+        var server = new EmbeddedChannel(receipts, new BundleDelivery(), codec);
+        try {
+            send(server, 2);
+            server.writeOutbound(RakNetSimpleMultiChannelCodec.SIGNAL_START_MULTICHANNEL);
+            send(server, 7);
+            assertOutboundLane(server, 0xfd, 0);
+            assertOutboundLane(server, Constants.RAKNET_PING_PACKET_ID, 7);
+            // The first chunk is already forwarded, even without the marker's acknowledgement.
+            assertOutboundLane(server, 0xfd, 0);
+            var first = receipts.pending.removeFirst();
+            var marker = receipts.pending.removeFirst();
+            var chunk = receipts.pending.removeFirst();
+            if (expire) {
+                server.advanceTimeBy(3, java.util.concurrent.TimeUnit.SECONDS);
+                server.runScheduledPendingTasks();
+            }
+            marker.setSuccess();
+            chunk.setSuccess();
+            send(server, 2);
+            // The marker and a newer chunk cannot overtake the original ordered prefix.
+            assertOutboundLane(server, 0xfd, 0);
+            receipts.pending.removeFirst().setSuccess();
+            first.setSuccess();
+            send(server, 7);
+            assertOutboundLane(server, 0xfd, expire ? 0 : 7);
+            receipts.pending.removeFirst().setSuccess();
+            assertTrue(server.isActive());
+        } finally {
+            server.finishAndReleaseAll();
+        }
+    }
+
+    /** A reset invalidates the previous world's marker even after a successor starts. */
+    @Test
+    void serverPromotionRejectsThePreviousWorldsMarker() {
+        var receipts = new Receipts();
+        var codec = new RakNetSimpleMultiChannelCodec(0xfd, true);
+        codec.addHandler((bytes, quiet) -> bytes.getUnsignedByte(bytes.readerIndex()));
+        var server = new EmbeddedChannel(receipts, new BundleDelivery(), codec);
+        try {
+            server.writeOutbound(RakNetSimpleMultiChannelCodec.SIGNAL_START_MULTICHANNEL);
+            assertOutboundLane(server, Constants.RAKNET_PING_PACKET_ID, 7);
+            var oldMarker = receipts.pending.removeFirst();
+            server.writeOutbound(SynchronizationLayer.SYNC_REQUEST_OBJECT);
+            server.writeOutbound(RakNetSimpleMultiChannelCodec.SIGNAL_START_MULTICHANNEL);
+            assertOutboundLane(server, Constants.RAKNET_PING_PACKET_ID, 7);
+            var currentMarker = receipts.pending.removeFirst();
+            oldMarker.setSuccess();
+
+            var original = server.newPromise();
+            var marked = new PlayLivenessWrite(server.pipeline().context(codec), original);
+            server.writeAndFlush(Unpooled.buffer(1).writeByte(4), marked);
+            assertOutboundLane(server, 0xfd, 0);
+            receipts.pending.removeFirst().setSuccess();
+            assertTrue(original.isSuccess());
+
+            currentMarker.setSuccess();
+            send(server, 7);
+            assertOutboundLane(server, 0xfd, 7);
+            receipts.pending.removeFirst().setSuccess();
+        } finally {
+            server.finishAndReleaseAll();
+        }
+    }
+
+    /** Bypassing the mixed bundle for marked liveness must not release ordinary successors. */
+    @Test
+    void serverPlayLivenessBypassesGameplayFence() {
+        var receipts = new Receipts();
+        var codec = new RakNetSimpleMultiChannelCodec(0xfd, true);
+        codec.addHandler((bytes, quiet) -> {
+            int id = bytes.getUnsignedByte(bytes.readerIndex());
+            return id == 0 ? Integer.MIN_VALUE : id;
+        });
+        var server = new EmbeddedChannel(receipts, new BundleDelivery(), codec);
+        server.attr(BundleWire.PEER).set(true);
+        try {
+            server.writeOutbound(RakNetSimpleMultiChannelCodec.SIGNAL_START_MULTICHANNEL);
+            assertOutboundLane(server, Constants.RAKNET_PING_PACKET_ID, 7);
+            receipts.pending.removeFirst().setSuccess();
+            send(server, 0, 2, 7, 0, 3);
+            assertOutboundLane(server, BundleWire.MIXED, 2);
+            assertNull(server.readOutbound());
+
+            final var original = server.newPromise();
+            final var marked = new PlayLivenessWrite(server.pipeline().context(codec), original);
+            server.writeAndFlush(Unpooled.buffer(1).writeByte(4), marked);
+            FrameData control = server.readOutbound();
+            assertNotNull(control);
+            try {
+                assertEquals(0xfd, control.getPacketId());
+                assertEquals(FramedPacket.Reliability.RELIABLE, control.getReliability());
+            } finally {
+                control.release();
+            }
+            receipts.pending.removeLast().setSuccess();
+            assertTrue(original.isSuccess());
+            assertNull(server.readOutbound());
+
+            receipts.pending.removeFirst().setSuccess();
+            assertOutboundLane(server, 0xfd, 3);
+            receipts.pending.removeFirst().setSuccess();
+        } finally {
+            server.finishAndReleaseAll();
+        }
+    }
+
+    /**
+     * Reads and releases one transport frame while checking its wire identifier and order lane.
+     *
+     * @param server outgoing transport fixture
+     * @param id expected frame identifier
+     * @param lane expected ordering channel
+     */
+    private static void assertOutboundLane(
+            final EmbeddedChannel server, final int id, final int lane) {
+        FrameData frame = server.readOutbound();
+        assertNotNull(frame);
+        try {
+            assertEquals(id, frame.getPacketId());
+            assertEquals(lane, frame.getOrderChannel());
+        } finally {
+            frame.release();
         }
     }
 

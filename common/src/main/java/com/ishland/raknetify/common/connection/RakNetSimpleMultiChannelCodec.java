@@ -47,6 +47,8 @@ import org.jspecify.annotations.Nullable;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Queue;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Wraps Minecraft payloads in RakNet frames and selects their ordering or reliability policy. The
@@ -67,13 +69,37 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
     /** Frame identifier used to wrap and recognize Minecraft payloads. */
     private final int packetId;
 
+    /** Server opt-in: keep forwarding ordered packets while waiting for the lane change. */
+    private final boolean deferredServerStart;
+
+    /** Bounds the optional promotion; an expired attempt keeps the ordered lane. */
+    private static final long SERVER_PROMOTION_SECONDS = 2;
+
+    /** Separates acknowledgements from previous play phases on the same connection. */
+    private long nextServerAttempt;
+
+    private long serverAttempt;
+    private boolean serverMarkerAcknowledged;
+    private @Nullable ScheduledFuture<?> serverPromotionTimeout;
+
     /**
      * Creates a framing codec before any protocol-specific channel rules are installed.
      *
      * @param packetId RakNet frame identifier reserved for Minecraft payloads
      */
     public RakNetSimpleMultiChannelCodec(final int packetId) {
+        this(packetId, false);
+    }
+
+    /**
+     * Enables optional, non-blocking lane promotion on a direct server connection.
+     *
+     * @param packetId RakNet frame identifier reserved for Minecraft payloads
+     * @param deferredServerStart whether ordered writes should continue during negotiation
+     */
+    public RakNetSimpleMultiChannelCodec(final int packetId, final boolean deferredServerStart) {
         this.packetId = packetId;
+        this.deferredServerStart = deferredServerStart;
     }
 
     /** Immutable classifier snapshot published after registration changes, in precedence order. */
@@ -194,6 +220,7 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
     public void handlerRemoved(final ChannelHandlerContext ctx) throws Exception {
         super.handlerRemoved(ctx);
         opaqueDelivery = null;
+        cancelServerPromotion();
         final var failure = new IllegalStateException("Channel closed");
         bundle.fail(failure);
         failPendingWrites(failure);
@@ -225,6 +252,7 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
             return;
         }
         if (msg instanceof SynchronizationLayer.SyncRequest) {
+            cancelServerPromotion();
             if (this.isMultichannelEnabled) {
                 if (Constants.DEBUG) {
                     System.out.println(
@@ -284,6 +312,10 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
             System.out.println(ConsoleMessages.text("multichannel_unavailable"));
             return;
         }
+        if (deferredServerStart) {
+            startServerPromotion(ctx);
+            return;
+        }
         final ByteBuf buf = ctx.alloc().buffer(1).writeByte(0);
         try {
             final FrameData frameData =
@@ -310,6 +342,71 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
     }
 
     /**
+     * Probes for multichannel after world entry without interrupting the ordered traffic.
+     *
+     * @param ctx outgoing server pipeline that owns the attempt and its acknowledgements
+     */
+    private void startServerPromotion(final ChannelHandlerContext ctx) {
+        if (serverAttempt != 0) {
+            return;
+        }
+        final long attempt = ++nextServerAttempt;
+        serverAttempt = attempt;
+        serverMarkerAcknowledged = false;
+        serverPromotionTimeout =
+                ctx.executor()
+                        .schedule(
+                                () -> {
+                                    if (serverAttempt == attempt) {
+                                        cancelServerPromotion();
+                                    }
+                                },
+                                SERVER_PROMOTION_SECONDS,
+                                TimeUnit.SECONDS);
+
+        final ByteBuf marker = ctx.alloc().buffer(1).writeByte(0);
+        try {
+            final FrameData frame =
+                    FrameData.create(ctx.alloc(), Constants.RAKNET_PING_PACKET_ID, marker);
+            frame.setOrderChannel(7);
+            ctx.writeAndFlush(frame)
+                    .addListener(result -> {
+                        if (serverAttempt != attempt) {
+                            return;
+                        }
+                        if (!result.isSuccess()) {
+                            cancelServerPromotion();
+                            return;
+                        }
+                        serverMarkerAcknowledged = true;
+                        finishServerPromotion();
+                    });
+        } finally {
+            marker.release();
+        }
+    }
+
+    /** Invalidates late acknowledgements and releases the optional phase deadline. */
+    private void cancelServerPromotion() {
+        serverAttempt = 0;
+        if (serverPromotionTimeout != null) {
+            serverPromotionTimeout.cancel(false);
+            serverPromotionTimeout = null;
+        }
+    }
+
+    /** Opens separate lanes only when no ordered packet or incomplete bundle can be overtaken. */
+    private void finishServerPromotion() {
+        if (serverAttempt != 0
+                && serverMarkerAcknowledged
+                && pendingSingleChannelWrites == 0
+                && !bundle.active()) {
+            cancelServerPromotion();
+            isMultichannelEnabled = true;
+        }
+    }
+
+    /**
      * Tracks every pre-negotiation packet so a marker ACK cannot bypass an earlier lost frame.
      *
      * @param ctx outbound context forwarding the owned frame
@@ -323,6 +420,13 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
             pendingSingleChannelWrites++;
             completion.addListener(future -> {
                 pendingSingleChannelWrites--;
+                if (deferredServerStart) {
+                    if (future.isSuccess()) {
+                        finishServerPromotion();
+                    } else {
+                        cancelServerPromotion();
+                    }
+                }
                 if (!future.isSuccess() && queuePendingWrites) {
                     failPendingWrites(future.cause());
                     ctx.close().addListener(network.ycc.raknet.RakNet.INTERNAL_WRITE_LISTENER);
@@ -378,7 +482,18 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
             final ChannelHandlerContext ctx, final ByteBuf buf, final ChannelPromise promise) {
         if (CompatibilityPolicy.isOrdered(ctx.channel())) {
             opaqueDelivery = null;
-            writeFrame(ctx, FrameData.create(ctx.alloc(), packetId, buf), promise);
+            writeFrame(
+                    ctx,
+                    FrameData.create(ctx.alloc(), packetId, buf),
+                    PlayLivenessWrite.ordinary(promise));
+            return;
+        }
+        if (deferredServerStart
+                && isMultichannelEnabled
+                && !bundle.active()
+                && promise instanceof PlayLivenessWrite) {
+            // A typed server-side control frame never inherits an opaque payload's lane.
+            emit(ctx, routedFrame(ctx, buf, -1), promise);
             return;
         }
         final int route = getChannelOverride(buf, !isMultichannelEnabled);
@@ -389,10 +504,11 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
         }
         final int lane = isMultichannelEnabled || queuePendingWrites ? route : 0;
         if (bundle.active()) {
-            bundle.append(buf, lane, promise);
+            bundle.append(buf, lane, PlayLivenessWrite.ordinary(promise));
             return;
         }
-        writeStandalone(ctx, buf, lane, promise);
+        // Before promotion (and inside a bundle), the local marker must not escape to delivery.
+        writeStandalone(ctx, buf, lane, PlayLivenessWrite.ordinary(promise));
     }
 
     /**

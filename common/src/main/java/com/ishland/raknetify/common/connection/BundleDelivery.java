@@ -37,6 +37,7 @@ import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.Future;
 
 import network.ycc.raknet.frame.FrameData;
+import network.ycc.raknet.packet.FramedPacket;
 
 import java.nio.channels.ClosedChannelException;
 import java.util.ArrayDeque;
@@ -108,6 +109,14 @@ final class BundleDelivery extends ChannelDuplexHandler {
         if (closed) {
             ReferenceCountUtil.release(message);
             promise.tryFailure(new ClosedChannelException());
+            return;
+        }
+        if (promise instanceof PlayLivenessWrite
+                && message instanceof FrameData frame
+                && frame.getReliability() == FramedPacket.Reliability.RELIABLE
+                && !CompatibilityPolicy.isOrdered(ctx.channel())) {
+            // Independent play liveness does not enter or extend a gameplay fence.
+            forward(ctx, frame, promise);
             return;
         }
         int lane = orderedLane(message);
