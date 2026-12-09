@@ -62,6 +62,7 @@ final class StartupScheduler {
      * @param pluginType public plugin API
      * @param task deferred action
      * @param spigot fallback used only when the global scheduler API is absent
+     * @throws IllegalStateException if the available global scheduler cannot be invoked
      */
     static void schedule(
             final Object server,
