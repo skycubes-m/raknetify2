@@ -89,6 +89,7 @@ class StartupSchedulerTest {
     }
 
     /** Public fixture matching the scheduler accessor signature exposed by Paper. */
+    @FunctionalInterface
     public interface PaperServer {
         /**
          * Supplies the fixture global scheduler.
@@ -99,6 +100,7 @@ class StartupSchedulerTest {
     }
 
     /** Fixture for the Paper API method used by Raknetify2, without a test dependency on Paper. */
+    @FunctionalInterface
     public interface GlobalScheduler {
         /**
          * Queues the callback for later execution.

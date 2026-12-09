@@ -70,7 +70,7 @@ public final class RaknetifySpigotPlugin extends JavaPlugin {
                                     System.getProperty("raknetify.spigot.portOverride")),
                             packetEvents);
             listeners = owner;
-            owner.bind().whenComplete((ignored, failure) -> finishStartup(owner, failure));
+            owner.bind().addListener(bound -> finishStartup(owner, bound.cause()));
         } catch (Exception exception) {
             getLogger().log(Level.SEVERE, ConsoleMessages.text("start_error"), exception);
             getServer().getPluginManager().disablePlugin(this);
@@ -103,7 +103,12 @@ public final class RaknetifySpigotPlugin extends JavaPlugin {
         owner.close();
         getLogger().log(Level.SEVERE, ConsoleMessages.text("start_error"), failure);
         // The bind future completes on Netty, never change the Bukkit lifecycle from there.
-        StartupScheduler.runNextTick(this, () -> disableIfCurrent(owner));
+        try {
+            StartupScheduler.runNextTick(this, () -> disableIfCurrent(owner));
+        } catch (RuntimeException exception) {
+            // The sockets are already closing, even if server shutdown rejects the callback.
+            getLogger().log(Level.WARNING, ConsoleMessages.text("start_error"), exception);
+        }
     }
 
     /**

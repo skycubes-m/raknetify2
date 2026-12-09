@@ -43,7 +43,9 @@ import io.netty.channel.group.ChannelGroup;
 import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioDatagramChannel;
+import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GlobalEventExecutor;
+import io.netty.util.concurrent.Promise;
 
 import network.ycc.raknet.server.channel.RakNetServerChannel;
 
@@ -54,6 +56,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Keeps UDP resources separate from server-owned TCP channels and shuts them down together. */
 final class SpigotListeners implements AutoCloseable {
@@ -157,15 +160,15 @@ final class SpigotListeners implements AutoCloseable {
     /**
      * Binds a companion UDP socket for every ordinary IP-based Minecraft TCP listener.
      *
-     * @return completion of every requested bind
+     * @return successful completion of every requested bind, or the first failure
      * @throws IllegalStateException if no usable listener exists or the owner was already used
      */
-    synchronized CompletableFuture<Void> bind() {
+    synchronized Future<Void> bind() {
         if (started || closed) {
             throw new IllegalStateException("UDP listeners already started or closed");
         }
         started = true;
-        List<CompletableFuture<Void>> binds = new ArrayList<>();
+        List<ChannelFuture> binds = new ArrayList<>();
         for (Channel listener : access.listeners()) {
             if (listener.isActive()
                     && listener.localAddress() instanceof InetSocketAddress address) {
@@ -175,7 +178,18 @@ final class SpigotListeners implements AutoCloseable {
         if (binds.isEmpty()) {
             throw new IllegalStateException(ConsoleMessages.text("no_tcp"));
         }
-        return CompletableFuture.allOf(binds.toArray(CompletableFuture<?>[]::new));
+        Promise<Void> result = GlobalEventExecutor.INSTANCE.newPromise();
+        AtomicInteger remaining = new AtomicInteger(binds.size());
+        for (ChannelFuture bind : binds) {
+            bind.addListener(bound -> {
+                if (!bound.isSuccess()) {
+                    result.tryFailure(bound.cause());
+                } else if (remaining.decrementAndGet() == 0) {
+                    result.trySuccess(null);
+                }
+            });
+        }
+        return result;
     }
 
     /**
@@ -186,7 +200,7 @@ final class SpigotListeners implements AutoCloseable {
      * @param original TCP listener's bound address
      * @return asynchronous result of the UDP bind
      */
-    private CompletableFuture<Void> bind(final Channel listener, final InetSocketAddress original) {
+    private ChannelFuture bind(final Channel listener, final InetSocketAddress original) {
         ChannelHandler acceptor = ServerAccess.acceptor(listener);
         InetSocketAddress address =
                 portOverride == 0
@@ -200,15 +214,7 @@ final class SpigotListeners implements AutoCloseable {
                         .localAddress(address)
                         .bind();
         channels.add(future.channel());
-        CompletableFuture<Void> result = new CompletableFuture<>();
-        future.addListener(bound -> {
-            if (bound.isSuccess()) {
-                result.complete(null);
-            } else {
-                result.completeExceptionally(bound.cause());
-            }
-        });
-        return result;
+        return future;
     }
 
     /**
