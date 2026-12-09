@@ -32,12 +32,22 @@ import com.ishland.raknetify.common.connection.SynchronizationLayer;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import io.netty.util.ReferenceCountUtil;
+
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 /**
  * Observes native packets at login and world boundaries while retaining the original packet
  * listener.
  */
 final class SpigotPacketHandler extends ChannelDuplexHandler {
+    /** Caps the optional probe pause independently of the client's load notification. */
+    private static final long EARLY_DEBUG_PING_LIMIT_NANOS = TimeUnit.SECONDS.toNanos(3);
+
+    /** Monotonic time source for the probe pause; unrelated to the ordering state machine. */
+    private final LongSupplier nanoTime;
+
     /** Candidate encryption state, committed only after native challenge verification succeeds. */
     private final SpigotCipherState cipher;
 
@@ -50,6 +60,9 @@ final class SpigotPacketHandler extends ChannelDuplexHandler {
     /** True between the world's initial packet and the client's loaded notification. */
     private boolean awaitingPlayerLoaded;
 
+    /** Monotonic start time of the current pause; only consulted while a load is pending. */
+    private long loadStartedNanos;
+
     /** Prevents a liveness packet from overtaking world or protocol initialization. */
     private boolean playerLoaded;
 
@@ -60,8 +73,23 @@ final class SpigotPacketHandler extends ChannelDuplexHandler {
      * @param guard inbound guard sharing compression and encryption decisions
      */
     SpigotPacketHandler(final SpigotCipherState cipher, final SpigotTransportGuard guard) {
+        this(cipher, guard, System::nanoTime);
+    }
+
+    /**
+     * Binds a connection to a monotonic time source for its bounded diagnostic pause.
+     *
+     * @param cipher key exchange state owned by this connection
+     * @param guard inbound guard sharing compression and encryption decisions
+     * @param nanoTime monotonic clock in nanoseconds
+     */
+    SpigotPacketHandler(
+            final SpigotCipherState cipher,
+            final SpigotTransportGuard guard,
+            final LongSupplier nanoTime) {
         this.cipher = cipher;
         this.guard = guard;
+        this.nanoTime = nanoTime;
     }
 
     /**
@@ -74,8 +102,7 @@ final class SpigotPacketHandler extends ChannelDuplexHandler {
     }
 
     /**
-     * Captures the shared secret before native processing and adapts ciphers only after native
-     * validation.
+     * Omits optional game probes while the world loads and tracks native login and load boundaries.
      *
      * @param ctx context immediately before the native packet listener
      * @param msg decoded Minecraft packet
@@ -83,8 +110,18 @@ final class SpigotPacketHandler extends ChannelDuplexHandler {
      */
     @Override
     public void channelRead(final ChannelHandlerContext ctx, final Object msg) throws Exception {
-        if ("net.minecraft.network.protocol.login.ServerboundKeyPacket"
-                .equals(msg.getClass().getName())) {
+        final String name = msg.getClass().getName();
+        if (play
+                && awaitingPlayerLoaded
+                && "net.minecraft.network.protocol.ping.ServerboundPingRequestPacket".equals(name)
+                && nanoTime.getAsLong() - loadStartedNanos < EARLY_DEBUG_PING_LIMIT_NANOS) {
+            // F3 sends a new probe each tick and does not wait for a reply. Echoing those probes
+            // on the initial ordered lane produces stale samples and adds traffic during terrain
+            // delivery. This is not KeepAlive, and status requests never enter this PLAY branch.
+            ReferenceCountUtil.release(msg);
+            return;
+        }
+        if ("net.minecraft.network.protocol.login.ServerboundKeyPacket".equals(name)) {
             cipher.capture(msg);
         }
         ctx.fireChannelRead(msg);
@@ -92,7 +129,7 @@ final class SpigotPacketHandler extends ChannelDuplexHandler {
         if (awaitingPlayerLoaded
                 && play
                 && "net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket"
-                        .equals(msg.getClass().getName())) {
+                        .equals(name)) {
             awaitingPlayerLoaded = false;
             playerLoaded = true;
             ctx.writeAndFlush(RakNetSimpleMultiChannelCodec.SIGNAL_START_MULTICHANNEL)
@@ -157,6 +194,9 @@ final class SpigotPacketHandler extends ChannelDuplexHandler {
                     "net.minecraft.network.protocol.game.ClientboundStartConfigurationPacket" -> {
                 playerLoaded = false;
                 awaitingPlayerLoaded = play;
+                if (awaitingPlayerLoaded) {
+                    loadStartedNanos = nanoTime.getAsLong();
+                }
                 ctx.write(SynchronizationLayer.SYNC_REQUEST_OBJECT)
                         .addListener(network.ycc.raknet.RakNet.INTERNAL_WRITE_LISTENER);
             }
