@@ -43,6 +43,9 @@ import org.junit.jupiter.api.Test;
 
 import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 /** Verifies the RakNet-only observer forwards native play inputs without replaying early probes. */
 class SpigotJoinDebugPingTest {
@@ -107,17 +110,86 @@ class SpigotJoinDebugPingTest {
     }
 
     /**
+     * Resumes probes without a loaded packet; quiet expiry must not start multichannel.
+     *
+     * @throws NoSuchAlgorithmException if the JDK lacks the server key algorithm
+     */
+    @Test
+    void expiresDiagnosticPauseWithoutPromoting() throws NoSuchAlgorithmException {
+        var clock = new AtomicLong();
+        var channel = connection(clock::get);
+        try {
+            beginWorldLoad(channel, new ClientboundLoginPacket());
+            clock.set(TimeUnit.SECONDS.toNanos(3) - 1);
+            assertFalse(channel.writeInbound(new ServerboundPingRequestPacket(1)));
+            clock.incrementAndGet();
+            var resumed = new ServerboundPingRequestPacket(2);
+            assertTrue(channel.writeInbound(resumed));
+            assertSame(resumed, channel.readInbound());
+            assertNull(channel.readOutbound());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    /**
+     * A late load still promotes exactly once; a later respawn gets its own finite pause.
+     *
+     * @throws NoSuchAlgorithmException if the JDK lacks the server key algorithm
+     */
+    @Test
+    void lateLoadStillPromotesAndRespawnRestartsDiagnosticPause() throws NoSuchAlgorithmException {
+        var clock = new AtomicLong();
+        var channel = connection(clock::get);
+        try {
+            beginWorldLoad(channel, new ClientboundLoginPacket());
+            clock.set(TimeUnit.SECONDS.toNanos(4));
+            var resumed = new ServerboundPingRequestPacket(1);
+            assertTrue(channel.writeInbound(resumed));
+            assertSame(resumed, channel.readInbound());
+            assertNull(channel.readOutbound());
+            finishWorldLoad(channel);
+            var duplicate = new ServerboundPlayerLoadedPacket();
+            assertTrue(channel.writeInbound(duplicate));
+            assertSame(duplicate, channel.readInbound());
+            assertNull(channel.readOutbound());
+
+            beginWorldLoad(channel, new ClientboundRespawnPacket());
+            assertFalse(channel.writeInbound(new ServerboundPingRequestPacket(2)));
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(3));
+            var respawned = new ServerboundPingRequestPacket(3);
+            assertTrue(channel.writeInbound(respawned));
+            assertSame(respawned, channel.readInbound());
+            assertNull(channel.readOutbound());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    /**
      * Uses the actual plugin observer and guard, not a separate copy of the decision.
      *
      * @return embedded pipeline for one direct RakNet connection
      * @throws NoSuchAlgorithmException if RSA is not available
      */
     private static EmbeddedChannel connection() throws NoSuchAlgorithmException {
+        return connection(() -> 0L);
+    }
+
+    /**
+     * Drives elapsed time separately from the native world-loaded marker.
+     *
+     * @param nanoTime monotonic test clock
+     * @return embedded pipeline for one direct RakNet connection
+     * @throws NoSuchAlgorithmException if RSA is not available
+     */
+    private static EmbeddedChannel connection(final LongSupplier nanoTime)
+            throws NoSuchAlgorithmException {
         var generator = KeyPairGenerator.getInstance("RSA");
         generator.initialize(2048);
         var cipher = new SpigotCipherState(generator.generateKeyPair().getPrivate());
         return new EmbeddedChannel(
-                new SpigotPacketHandler(cipher, new SpigotTransportGuard(cipher)));
+                new SpigotPacketHandler(cipher, new SpigotTransportGuard(cipher), nanoTime));
     }
 
     /**
