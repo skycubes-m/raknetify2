@@ -25,6 +25,7 @@
 
 package com.ishland.raknetify.spigot;
 
+import com.ishland.raknetify.common.connection.PlayLivenessWrite;
 import com.ishland.raknetify.common.connection.RakNetSimpleMultiChannelCodec;
 import com.ishland.raknetify.common.connection.SynchronizationLayer;
 
@@ -45,6 +46,12 @@ final class SpigotPacketHandler extends ChannelDuplexHandler {
 
     /** Whether outgoing packet IDs currently belong to the play protocol. */
     private boolean play;
+
+    /** True between the world's initial packet and the client's loaded notification. */
+    private boolean awaitingPlayerLoaded;
+
+    /** Prevents a liveness packet from overtaking world or protocol initialization. */
+    private boolean playerLoaded;
 
     /**
      * Creates a packet observer for one connection without retaining player or world state.
@@ -82,6 +89,15 @@ final class SpigotPacketHandler extends ChannelDuplexHandler {
         }
         ctx.fireChannelRead(msg);
         guard.refresh(ctx.pipeline());
+        if (awaitingPlayerLoaded
+                && play
+                && "net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket"
+                        .equals(msg.getClass().getName())) {
+            awaitingPlayerLoaded = false;
+            playerLoaded = true;
+            ctx.writeAndFlush(RakNetSimpleMultiChannelCodec.SIGNAL_START_MULTICHANNEL)
+                    .addListener(network.ycc.raknet.RakNet.INTERNAL_WRITE_LISTENER);
+        }
     }
 
     /**
@@ -106,13 +122,22 @@ final class SpigotPacketHandler extends ChannelDuplexHandler {
             return;
         }
         transition(ctx, name);
-        super.write(ctx, msg, promise);
+        final boolean liveness =
+                play
+                        && playerLoaded
+                        && ("net.minecraft.network.protocol.common.ClientboundKeepAlivePacket"
+                                        .equals(name)
+                                || "net.minecraft.network.protocol.common.ClientboundPingPacket"
+                                        .equals(name)
+                                || "net.minecraft.network.protocol.ping.ClientboundPongResponsePacket"
+                                        .equals(name));
+        super.write(ctx, msg, liveness ? new PlayLivenessWrite(ctx, promise) : promise);
         guard.refresh(ctx.pipeline());
     }
 
     /**
-     * Flushes previous ordering domains before a world or protocol reset and starts routing at the
-     * command tree.
+     * Resets the ordering domains before a world or protocol transition. Independent routing
+     * resumes only after the client reports that the new world is loaded.
      *
      * @param ctx outbound context through which control markers precede their corresponding packet
      * @param name complete native packet class name
@@ -129,12 +154,12 @@ final class SpigotPacketHandler extends ChannelDuplexHandler {
         switch (name) {
             case "net.minecraft.network.protocol.game.ClientboundLoginPacket",
                     "net.minecraft.network.protocol.game.ClientboundRespawnPacket",
-                    "net.minecraft.network.protocol.game.ClientboundStartConfigurationPacket" ->
-                    ctx.write(SynchronizationLayer.SYNC_REQUEST_OBJECT)
-                            .addListener(network.ycc.raknet.RakNet.INTERNAL_WRITE_LISTENER);
-            case "net.minecraft.network.protocol.game.ClientboundCommandsPacket" ->
-                    ctx.write(RakNetSimpleMultiChannelCodec.SIGNAL_START_MULTICHANNEL)
-                            .addListener(network.ycc.raknet.RakNet.INTERNAL_WRITE_LISTENER);
+                    "net.minecraft.network.protocol.game.ClientboundStartConfigurationPacket" -> {
+                playerLoaded = false;
+                awaitingPlayerLoaded = play;
+                ctx.write(SynchronizationLayer.SYNC_REQUEST_OBJECT)
+                        .addListener(network.ycc.raknet.RakNet.INTERNAL_WRITE_LISTENER);
+            }
             default -> {}
         }
     }

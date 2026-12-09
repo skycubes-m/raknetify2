@@ -47,6 +47,8 @@ import org.jspecify.annotations.Nullable;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Queue;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Wraps Minecraft payloads in RakNet frames and selects their ordering or reliability policy. The
@@ -67,13 +69,54 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
     /** Frame identifier used to wrap and recognize Minecraft payloads. */
     private final int packetId;
 
+    /** Server opt-in: postpone a bounded lane change until after world entry. */
+    private final boolean deferredServerStart;
+
+    /** Bounds the optional promotion; an expired attempt keeps the ordered lane. */
+    private static final long SERVER_PROMOTION_SECONDS = 2;
+
+    /** Caps retained packet bytes while the old lane drains. */
+    private static final int SERVER_PROMOTION_MAX_BYTES = 4 * 1024 * 1024;
+
+    /** Caps bookkeeping even when buffered packets are very small. */
+    private static final int SERVER_PROMOTION_MAX_WRITES = 1024;
+
+    /** Owns the retained payloads submitted after the fixed ordered prefix. */
+    private final Queue<ServerPromotionWrite> serverPromotionWrites = new ArrayDeque<>();
+
+    /** Total retained readable bytes for the active attempt. */
+    private int serverPromotionBytes;
+
+    /** Separates acknowledgements from previous play phases on the same connection. */
+    private long nextServerAttempt;
+
+    /** Active generation or zero after success, cancellation, or removal. */
+    private long serverAttempt;
+
+    /** Whether the marker for the active generation arrived. */
+    private boolean serverMarkerAcknowledged;
+
+    /** Deadline owned by the active generation. */
+    private @Nullable ScheduledFuture<?> serverPromotionTimeout;
+
     /**
      * Creates a framing codec before any protocol-specific channel rules are installed.
      *
      * @param packetId RakNet frame identifier reserved for Minecraft payloads
      */
     public RakNetSimpleMultiChannelCodec(final int packetId) {
+        this(packetId, false);
+    }
+
+    /**
+     * Enables optional, non-blocking lane promotion on a direct server connection.
+     *
+     * @param packetId RakNet frame identifier reserved for Minecraft payloads
+     * @param deferredServerStart whether to use the direct server’s post-load promotion
+     */
+    public RakNetSimpleMultiChannelCodec(final int packetId, final boolean deferredServerStart) {
         this.packetId = packetId;
+        this.deferredServerStart = deferredServerStart;
     }
 
     /** Immutable classifier snapshot published after registration changes, in precedence order. */
@@ -194,8 +237,10 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
     public void handlerRemoved(final ChannelHandlerContext ctx) throws Exception {
         super.handlerRemoved(ctx);
         opaqueDelivery = null;
+        cancelServerPromotion();
         final var failure = new IllegalStateException("Channel closed");
         bundle.fail(failure);
+        failServerPromotionWrites(failure);
         failPendingWrites(failure);
     }
 
@@ -225,6 +270,7 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
             return;
         }
         if (msg instanceof SynchronizationLayer.SyncRequest) {
+            completeServerPromotion(ctx, false);
             if (this.isMultichannelEnabled) {
                 if (Constants.DEBUG) {
                     System.out.println(
@@ -242,6 +288,8 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
             try {
                 writePayload(ctx, buf, promise);
             } catch (RuntimeException failure) {
+                cancelServerPromotion();
+                failServerPromotionWrites(failure);
                 bundle.fail(failure);
                 ctx.close().addListener(network.ycc.raknet.RakNet.INTERNAL_WRITE_LISTENER);
                 throw failure;
@@ -284,6 +332,10 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
             System.out.println(ConsoleMessages.text("multichannel_unavailable"));
             return;
         }
+        if (deferredServerStart) {
+            startServerPromotion(ctx);
+            return;
+        }
         final ByteBuf buf = ctx.alloc().buffer(1).writeByte(0);
         try {
             final FrameData frameData =
@@ -310,6 +362,121 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
     }
 
     /**
+     * Probes after world entry, then lets the fixed prefix on the old lane drain.
+     *
+     * @param ctx outgoing server pipeline that owns the attempt and its acknowledgements
+     */
+    private void startServerPromotion(final ChannelHandlerContext ctx) {
+        if (serverAttempt != 0) {
+            return;
+        }
+        final long attempt = ++nextServerAttempt;
+        serverAttempt = attempt;
+        serverMarkerAcknowledged = false;
+        serverPromotionTimeout =
+                ctx.executor()
+                        .schedule(
+                                () -> {
+                                    if (serverAttempt == attempt) {
+                                        completeServerPromotion(ctx, false);
+                                    }
+                                },
+                                SERVER_PROMOTION_SECONDS,
+                                TimeUnit.SECONDS);
+
+        final ByteBuf marker = ctx.alloc().buffer(1).writeByte(0);
+        try {
+            final FrameData frame =
+                    FrameData.create(ctx.alloc(), Constants.RAKNET_PING_PACKET_ID, marker);
+            frame.setOrderChannel(7);
+            ctx.writeAndFlush(frame)
+                    .addListener(result -> {
+                        if (serverAttempt != attempt) {
+                            return;
+                        }
+                        if (!result.isSuccess()) {
+                            completeServerPromotion(ctx, false);
+                            return;
+                        }
+                        serverMarkerAcknowledged = true;
+                        finishServerPromotion(ctx);
+                    });
+        } finally {
+            marker.release();
+        }
+    }
+
+    /** Invalidates late acknowledgements and releases the optional phase deadline. */
+    private void cancelServerPromotion() {
+        serverAttempt = 0;
+        if (serverPromotionTimeout != null) {
+            serverPromotionTimeout.cancel(false);
+            serverPromotionTimeout = null;
+        }
+    }
+
+    /**
+     * Opens separate lanes only after the finite old-lane prefix and marker are acknowledged.
+     *
+     * @param ctx outgoing server pipeline
+     */
+    private void finishServerPromotion(final ChannelHandlerContext ctx) {
+        if (serverAttempt != 0
+                && serverMarkerAcknowledged
+                && pendingSingleChannelWrites == 0
+                && !bundle.active()) {
+            completeServerPromotion(ctx, true);
+        }
+    }
+
+    /**
+     * Drains packets in submission order using either the new lanes or the original ordered lane.
+     *
+     * @param ctx outgoing server pipeline
+     * @param promote whether the marker and old-lane prefix both arrived
+     */
+    private void completeServerPromotion(final ChannelHandlerContext ctx, final boolean promote) {
+        if (serverAttempt == 0) {
+            return;
+        }
+        cancelServerPromotion();
+        isMultichannelEnabled = promote;
+
+        ServerPromotionWrite pending;
+        while ((pending = serverPromotionWrites.poll()) != null) {
+            final ByteBuf bytes = pending.payload();
+            serverPromotionBytes -= bytes.readableBytes();
+            try {
+                routePayload(ctx, bytes, pending.promise(), pending.route());
+            } catch (RuntimeException failure) {
+                pending.promise().tryFailure(failure);
+                failServerPromotionWrites(failure);
+                bundle.fail(failure);
+                ctx.fireExceptionCaught(failure);
+                ctx.close().addListener(network.ycc.raknet.RakNet.INTERNAL_WRITE_LISTENER);
+                return;
+            } finally {
+                bytes.release();
+            }
+        }
+        ctx.flush();
+    }
+
+    /**
+     * Releases messages which cannot be delivered after a terminal pipeline failure.
+     *
+     * @param failure the cause supplied to original application promises
+     */
+    private void failServerPromotionWrites(final Throwable failure) {
+        ServerPromotionWrite pending;
+        while ((pending = serverPromotionWrites.poll()) != null) {
+            serverPromotionBytes -= pending.payload().readableBytes();
+            pending.payload().release();
+            pending.promise().tryFailure(failure);
+        }
+    }
+
+    /**
      * Tracks every pre-negotiation packet so a marker ACK cannot bypass an earlier lost frame.
      *
      * @param ctx outbound context forwarding the owned frame
@@ -323,6 +490,13 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
             pendingSingleChannelWrites++;
             completion.addListener(future -> {
                 pendingSingleChannelWrites--;
+                if (deferredServerStart) {
+                    if (future.isSuccess()) {
+                        finishServerPromotion(ctx);
+                    } else {
+                        completeServerPromotion(ctx, false);
+                    }
+                }
                 if (!future.isSuccess() && queuePendingWrites) {
                     failPendingWrites(future.cause());
                     ctx.close().addListener(network.ycc.raknet.RakNet.INTERNAL_WRITE_LISTENER);
@@ -378,10 +552,83 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
             final ChannelHandlerContext ctx, final ByteBuf buf, final ChannelPromise promise) {
         if (CompatibilityPolicy.isOrdered(ctx.channel())) {
             opaqueDelivery = null;
-            writeFrame(ctx, FrameData.create(ctx.alloc(), packetId, buf), promise);
+            writeFrame(
+                    ctx,
+                    FrameData.create(ctx.alloc(), packetId, buf),
+                    PlayLivenessWrite.ordinary(promise));
+            return;
+        }
+        // Marked control packets never consult the opaque-payload classifier on a promoted lane.
+        if (canBypassGameplay(promise)) {
+            emit(ctx, routedFrame(ctx, buf, -1), promise);
             return;
         }
         final int route = getChannelOverride(buf, !isMultichannelEnabled);
+        if (!holdForServerPromotion(ctx, buf, promise, route)) {
+            routePayload(ctx, buf, promise, route);
+        }
+    }
+
+    /**
+     * Protects the fixed old-lane prefix without pausing any incomplete old-lane bundle.
+     *
+     * @param ctx outgoing pipeline
+     * @param buf packet bytes owned by the caller
+     * @param promise original write completion
+     * @param route classifier result from the source protocol phase
+     * @return whether the active promotion took ownership of a retained copy
+     */
+    private boolean holdForServerPromotion(
+            final ChannelHandlerContext ctx,
+            final ByteBuf buf,
+            final ChannelPromise promise,
+            final int route) {
+        if (serverAttempt == 0 || bundle.active()) {
+            return false;
+        }
+        final int bytes = buf.readableBytes();
+        if (serverPromotionWrites.size() >= SERVER_PROMOTION_MAX_WRITES
+                || bytes > SERVER_PROMOTION_MAX_BYTES - serverPromotionBytes) {
+            // Resume ordered delivery instead of letting a second queue grow unbounded.
+            completeServerPromotion(ctx, false);
+            return false;
+        }
+        serverPromotionBytes += bytes;
+        serverPromotionWrites.add(new ServerPromotionWrite(buf.retainedSlice(), route, promise));
+        return true;
+    }
+
+    /**
+     * Checks whether a typed liveness write is independent of ordered world state.
+     *
+     * @param promise completion identifying a native server liveness packet if marked
+     * @return whether the packet may use reliable unordered delivery
+     */
+    private boolean canBypassGameplay(final ChannelPromise promise) {
+        return deferredServerStart
+                && isMultichannelEnabled
+                && !bundle.active()
+                && promise instanceof PlayLivenessWrite;
+    }
+
+    /**
+     * Encodes a payload using the phase classification captured when it entered the codec.
+     *
+     * @param ctx outgoing pipeline
+     * @param buf packet bytes owned by the caller
+     * @param promise original write completion
+     * @param route classifier result from the source protocol phase
+     */
+    private void routePayload(
+            final ChannelHandlerContext ctx,
+            final ByteBuf buf,
+            final ChannelPromise promise,
+            final int route) {
+        if (canBypassGameplay(promise)) {
+            // A typed server-side control frame never inherits an opaque payload's lane.
+            emit(ctx, routedFrame(ctx, buf, -1), promise);
+            return;
+        }
         if (route == Integer.MIN_VALUE) {
             opaqueDelivery = null;
             delimiter(ctx, buf, promise);
@@ -389,10 +636,11 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
         }
         final int lane = isMultichannelEnabled || queuePendingWrites ? route : 0;
         if (bundle.active()) {
-            bundle.append(buf, lane, promise);
+            bundle.append(buf, lane, PlayLivenessWrite.ordinary(promise));
             return;
         }
-        writeStandalone(ctx, buf, lane, promise);
+        // Before promotion (and inside a bundle), the local marker must not escape to delivery.
+        writeStandalone(ctx, buf, lane, PlayLivenessWrite.ordinary(promise));
     }
 
     /**
@@ -702,4 +950,13 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
      * @param promise completion notification belonging to the original Minecraft write
      */
     private record PendingWrite(FrameData frameData, ChannelPromise promise) {}
+
+    /**
+     * A later packet held for the bounded server promotion, with its source protocol route.
+     *
+     * @param payload retained Minecraft bytes
+     * @param route classifier decision from the source protocol phase
+     * @param promise original application completion
+     */
+    private record ServerPromotionWrite(ByteBuf payload, int route, ChannelPromise promise) {}
 }

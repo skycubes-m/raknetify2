@@ -62,7 +62,7 @@ final class SpigotConnection {
                 .addAfter(
                         com.ishland.raknetify.common.connection.CompatibilityNegotiation.NAME,
                         RakNetSimpleMultiChannelCodec.NAME,
-                        new RakNetSimpleMultiChannelCodec(Constants.RAKNET_GAME_PACKET_ID));
+                        new RakNetSimpleMultiChannelCodec(Constants.RAKNET_GAME_PACKET_ID, true));
     }
 
     /**
