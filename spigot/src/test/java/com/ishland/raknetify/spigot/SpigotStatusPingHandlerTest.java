@@ -30,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.ishland.raknetify.common.connection.GracefulCloseHandler;
 
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
@@ -53,7 +54,7 @@ class SpigotStatusPingHandlerTest {
                         transport,
                         new GracefulCloseHandler(),
                         new SpigotStatusPingHandler(
-                                (context, msg) -> msg == statusPing ? pong : null));
+                                (context, msg) -> Objects.equals(msg, statusPing) ? pong : null));
         try {
             assertFalse(channel.writeInbound(statusPing));
             assertSame(pong, channel.readOutbound());
@@ -104,7 +105,7 @@ class SpigotStatusPingHandlerTest {
                 final ChannelPromise promise) {
             assertNull(acknowledgement);
             acknowledgement = promise;
-            context.write(message, context.voidPromise());
+            context.write(message).addListener(ChannelFutureListener.FIRE_EXCEPTION_ON_FAILURE);
         }
 
         /** Lets the graceful-close handler finish the pending close. */
