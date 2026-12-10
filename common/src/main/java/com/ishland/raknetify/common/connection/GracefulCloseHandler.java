@@ -25,9 +25,11 @@
 
 package com.ishland.raknetify.common.connection;
 
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import io.netty.util.AttributeKey;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.ScheduledFuture;
 
@@ -41,6 +43,30 @@ import java.util.concurrent.TimeUnit;
  * retransmissions.
  */
 public final class GracefulCloseHandler extends ChannelDuplexHandler {
+
+    /** Shared by shutdown initiators on one application channel, not the UDP listener. */
+    private static final AttributeKey<Boolean> APPLICATION_CLOSING =
+            AttributeKey.valueOf(GracefulCloseHandler.class, "applicationClosing");
+
+    /**
+     * Announces terminal shutdown before failing application writes or starting transport drain.
+     * This does not start the transport close or change the drain deadline.
+     *
+     * @param channel application channel whose remaining traffic should be rejected
+     */
+    public static void markApplicationClosing(final Channel channel) {
+        channel.attr(APPLICATION_CLOSING).set(Boolean.TRUE);
+    }
+
+    /**
+     * Checks whether either the transport or the application has begun terminal shutdown.
+     *
+     * @param channel application channel shared by the pipeline handlers
+     * @return whether no further application packets should be accepted
+     */
+    public static boolean isApplicationClosing(final Channel channel) {
+        return Boolean.TRUE.equals(channel.attr(APPLICATION_CLOSING).get());
+    }
 
     /** Maximum extra drain time before the existing transport close procedure takes over. */
     private final long timeoutNanos;
@@ -124,6 +150,7 @@ public final class GracefulCloseHandler extends ChannelDuplexHandler {
      */
     @Override
     public void close(final ChannelHandlerContext context, final ChannelPromise promise) {
+        markApplicationClosing(context.channel());
         if (this.closingPromise != null) {
             relayClose(promise);
             return;
@@ -189,6 +216,7 @@ public final class GracefulCloseHandler extends ChannelDuplexHandler {
      */
     @Override
     public void channelInactive(final ChannelHandlerContext context) {
+        markApplicationClosing(context.channel());
         if (this.closingPromise != null) {
             finishClose(context);
         } else {

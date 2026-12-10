@@ -25,6 +25,8 @@
 
 package com.ishland.raknetify.spigot;
 
+import com.ishland.raknetify.common.connection.GracefulCloseHandler;
+
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
@@ -41,9 +43,6 @@ import java.util.function.Predicate;
 final class SpigotDisconnectHandler extends ChannelDuplexHandler {
     /** Selects native terminal packets before serialization. */
     private final Predicate<Object> terminalPacket;
-
-    /** Once set on the channel event loop, no application packet may enter the drain. */
-    private boolean closing;
 
     /** Use the native login and common protocol disconnect packets in production. */
     SpigotDisconnectHandler() {
@@ -68,7 +67,7 @@ final class SpigotDisconnectHandler extends ChannelDuplexHandler {
      */
     @Override
     public void channelRead(final ChannelHandlerContext context, final Object message) {
-        if (closing) {
+        if (GracefulCloseHandler.isApplicationClosing(context.channel())) {
             ReferenceCountUtil.release(message);
         } else {
             context.fireChannelRead(message);
@@ -85,7 +84,8 @@ final class SpigotDisconnectHandler extends ChannelDuplexHandler {
     @Override
     public void exceptionCaught(final ChannelHandlerContext context, final Throwable cause) {
         if (!(cause instanceof ClosedChannelException)
-                || (!closing && context.channel().isOpen())) {
+                || (!GracefulCloseHandler.isApplicationClosing(context.channel())
+                        && context.channel().isOpen())) {
             context.fireExceptionCaught(cause);
         }
     }
@@ -98,7 +98,7 @@ final class SpigotDisconnectHandler extends ChannelDuplexHandler {
      */
     @Override
     public void close(final ChannelHandlerContext context, final ChannelPromise promise) {
-        closing = true;
+        GracefulCloseHandler.markApplicationClosing(context.channel());
         // The caller already owns this result; do not generate a second exception event.
         var unused = context.close(promise);
     }
@@ -110,7 +110,7 @@ final class SpigotDisconnectHandler extends ChannelDuplexHandler {
      */
     @Override
     public void channelInactive(final ChannelHandlerContext context) {
-        closing = true;
+        GracefulCloseHandler.markApplicationClosing(context.channel());
         context.fireChannelInactive();
     }
 
@@ -129,7 +129,7 @@ final class SpigotDisconnectHandler extends ChannelDuplexHandler {
             throws Exception {
         if (terminalPacket.test(message)) {
             writeAndClose(context, message, promise);
-        } else if (closing) {
+        } else if (GracefulCloseHandler.isApplicationClosing(context.channel())) {
             ReferenceCountUtil.release(message);
             if (!promise.isVoid()) {
                 promise.tryFailure(new ClosedChannelException());
@@ -179,7 +179,7 @@ final class SpigotDisconnectHandler extends ChannelDuplexHandler {
             final ChannelHandlerContext context,
             final Object message,
             final ChannelPromise promise) {
-        if (closing) {
+        if (GracefulCloseHandler.isApplicationClosing(context.channel())) {
             ReferenceCountUtil.release(message);
             if (!promise.isVoid()) {
                 // A duplicate may also carry Minecraft's blocking disconnect callback.
@@ -190,7 +190,7 @@ final class SpigotDisconnectHandler extends ChannelDuplexHandler {
             return;
         }
 
-        closing = true;
+        GracefulCloseHandler.markApplicationClosing(context.channel());
         ChannelPromise written = context.newPromise();
         context.writeAndFlush(message, written)
                 .addListener(sent ->

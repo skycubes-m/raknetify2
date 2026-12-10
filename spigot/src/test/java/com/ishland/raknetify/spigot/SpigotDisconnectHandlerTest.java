@@ -27,16 +27,20 @@ package com.ishland.raknetify.spigot;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.ishland.raknetify.common.connection.GracefulCloseHandler;
+
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.BlockingOperationException;
 
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
 import java.nio.channels.ClosedChannelException;
@@ -212,6 +216,60 @@ class SpigotDisconnectHandlerTest {
             channel.pipeline().fireExceptionCaught(new IllegalStateException("unexpected"));
             assertEquals(2, errors.get());
             close.finish();
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    /**
+     * A transport-initiated close must gate the native handler while acknowledgement is pending.
+     */
+    @Test
+    void transportCloseDoesNotReportExpectedWriteFailuresToMinecraft() {
+        var acknowledgement = new AtomicReference<@Nullable ChannelPromise>();
+        var transport =
+                new ChannelOutboundHandlerAdapter() {
+                    @Override
+                    public void write(
+                            final ChannelHandlerContext ctx,
+                            final Object message,
+                            final ChannelPromise promise) {
+                        ReferenceCountUtil.release(message);
+                        acknowledgement.set(promise);
+                    }
+                };
+        var lower = new ChannelDuplexHandler();
+        var errors = new AtomicInteger();
+        var channel =
+                new EmbeddedChannel(
+                        transport,
+                        new GracefulCloseHandler(),
+                        lower,
+                        new SpigotDisconnectHandler(),
+                        new ErrorCounter(errors));
+        try {
+            var pending = channel.writeAndFlush(Unpooled.buffer().writeByte(1));
+            var close = channel.pipeline().context(lower).close();
+            assertTrue(channel.isOpen());
+            assertFalse(close.isDone());
+            assertFalse(pending.isDone());
+
+            var late = Unpooled.buffer().writeByte(2);
+            var rejected =
+                    channel.newPromise()
+                            .addListener(ChannelFutureListener.FIRE_EXCEPTION_ON_FAILURE);
+            assertSame(rejected, channel.writeAndFlush(late, rejected));
+            assertInstanceOf(ClosedChannelException.class, rejected.cause());
+            assertEquals(0, late.refCnt());
+            assertFalse(channel.writeInbound(Unpooled.buffer().writeByte(3)));
+            assertEquals(0, errors.get());
+            assertFalse(close.isDone());
+
+            var ack = java.util.Objects.requireNonNull(acknowledgement.get());
+            assertSame(ack, ack.setSuccess());
+            assertTrue(pending.isSuccess());
+            assertTrue(close.isSuccess());
+            assertFalse(channel.isOpen());
         } finally {
             channel.finishAndReleaseAll();
         }
