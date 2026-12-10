@@ -458,8 +458,16 @@ class BundleTransportTest {
             }
             assertEquals(submitted, server.outboundMessages().size());
             assertTrue(writes.stream().noneMatch(io.netty.channel.ChannelFuture::isDone));
+            var closedWhenPendingWriteFailed = new java.util.concurrent.atomic.AtomicBoolean();
+            var observed = writes.get(writes.size() - 1);
+            assertSame(
+                    observed,
+                    observed.addListener(result ->
+                            closedWhenPendingWriteFailed.set(
+                                    GracefulCloseHandler.isApplicationClosing(server))));
             var failure = new java.io.IOException("Missing fenced frame");
             missing.setFailure(failure);
+            assertTrue(closedWhenPendingWriteFailed.get());
             writes.forEach(write -> assertSame(failure, write.cause()));
             assertFalse(server.isActive());
         } finally {
@@ -615,7 +623,7 @@ class BundleTransportTest {
             if (overflow) {
                 var large = Unpooled.buffer(4 * 1024 * 1024);
                 large.writeByte(2).writeZero(large.writableBytes());
-                server.writeAndFlush(large);
+                assertFalse(server.writeAndFlush(large).isDone());
             } else {
                 server.advanceTimeBy(3, java.util.concurrent.TimeUnit.SECONDS);
                 server.runScheduledPendingTasks();
@@ -691,7 +699,7 @@ class BundleTransportTest {
 
             var original = server.newPromise();
             var marked = new PlayLivenessWrite(server.pipeline().context(codec), original);
-            server.writeAndFlush(Unpooled.buffer(1).writeByte(4), marked);
+            assertFalse(server.writeAndFlush(Unpooled.buffer(1).writeByte(4), marked).isDone());
             assertNull(server.readOutbound());
             assertFalse(original.isDone());
 
@@ -788,7 +796,7 @@ class BundleTransportTest {
 
             final var original = server.newPromise();
             final var marked = new PlayLivenessWrite(server.pipeline().context(codec), original);
-            server.writeAndFlush(Unpooled.buffer(1).writeByte(4), marked);
+            assertFalse(server.writeAndFlush(Unpooled.buffer(1).writeByte(4), marked).isDone());
             FrameData control = server.readOutbound();
             assertNotNull(control);
             try {

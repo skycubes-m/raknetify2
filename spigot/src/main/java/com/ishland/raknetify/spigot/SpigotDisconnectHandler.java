@@ -25,15 +25,95 @@
 
 package com.ishland.raknetify.spigot;
 
+import com.ishland.raknetify.common.connection.GracefulCloseHandler;
+
+import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
+import io.netty.util.ReferenceCountUtil;
+
+import java.nio.channels.ClosedChannelException;
+import java.util.Objects;
+import java.util.function.Predicate;
 
 /**
  * Drains terminal disconnect packets before invoking native callbacks that may wait for channel
  * closure.
  */
-final class SpigotDisconnectHandler extends ChannelOutboundHandlerAdapter {
+final class SpigotDisconnectHandler extends ChannelDuplexHandler {
+    /** Selects native terminal packets before serialization. */
+    private final Predicate<Object> terminalPacket;
+
+    /** Use the native login and common protocol disconnect packets in production. */
+    SpigotDisconnectHandler() {
+        this(message -> isDisconnect(message.getClass().getName()));
+    }
+
+    /**
+     * Select terminal packets without a Minecraft dependency in the channel tests.
+     *
+     * @param terminalPacket predicate for outbound terminal packets
+     */
+    SpigotDisconnectHandler(final Predicate<Object> terminalPacket) {
+        this.terminalPacket = terminalPacket;
+    }
+
+    /**
+     * Drops queued inbound packets after terminal shutdown has started, including buffered
+     * keepalive replies that might request another disconnect.
+     *
+     * @param context this handler's connection context
+     * @param message decoded inbound packet
+     */
+    @Override
+    public void channelRead(final ChannelHandlerContext context, final Object message) {
+        if (GracefulCloseHandler.isApplicationClosing(context.channel())) {
+            ReferenceCountUtil.release(message);
+        } else {
+            context.fireChannelRead(message);
+        }
+    }
+
+    /**
+     * Prevents failed writes on a closing channel from re-entering the native exception handler,
+     * which can synchronously close the channel on this same event loop.
+     *
+     * @param context this handler's connection context
+     * @param cause failure raised by an earlier pipeline handler or write listener
+     */
+    @Override
+    public void exceptionCaught(final ChannelHandlerContext context, final Throwable cause) {
+        if (!(cause instanceof ClosedChannelException)
+                || (!GracefulCloseHandler.isApplicationClosing(context.channel())
+                        && context.channel().isOpen())) {
+            context.fireExceptionCaught(cause);
+        }
+    }
+
+    /**
+     * Stops application traffic before forwarding a direct close to the transport.
+     *
+     * @param context this handler's connection context
+     * @param promise completion of the requested close
+     */
+    @Override
+    public void close(final ChannelHandlerContext context, final ChannelPromise promise) {
+        GracefulCloseHandler.markApplicationClosing(context.channel());
+        // The caller already owns this result; do not generate a second exception event.
+        var unused = context.close(promise);
+    }
+
+    /**
+     * Stops application traffic when the peer finishes the connection.
+     *
+     * @param context this handler's connection context
+     */
+    @Override
+    public void channelInactive(final ChannelHandlerContext context) {
+        GracefulCloseHandler.markApplicationClosing(context.channel());
+        context.fireChannelInactive();
+    }
+
     /**
      * Keeps ordinary packet promises unchanged and gives terminal packets an asynchronous close
      * sequence.
@@ -47,11 +127,31 @@ final class SpigotDisconnectHandler extends ChannelOutboundHandlerAdapter {
     public void write(
             final ChannelHandlerContext context, final Object message, final ChannelPromise promise)
             throws Exception {
-        if (isDisconnect(message.getClass().getName())) {
+        if (terminalPacket.test(message)) {
             writeAndClose(context, message, promise);
+        } else if (GracefulCloseHandler.isApplicationClosing(context.channel())) {
+            ReferenceCountUtil.release(message);
+            if (!promise.isVoid()) {
+                promise.tryFailure(new ClosedChannelException());
+            }
         } else {
             super.write(context, message, promise);
         }
+    }
+
+    /**
+     * Sends a terminal STATUS response through the same gate as native disconnect packets.
+     *
+     * @param context status handler's context on the same connection
+     * @param response native pong packet
+     */
+    static void closeAfterStatusReply(final ChannelHandlerContext context, final Object response) {
+        ChannelHandlerContext disconnectContext =
+                Objects.requireNonNull(
+                        context.pipeline().context(SpigotDisconnectHandler.class),
+                        "RakNet disconnect handler missing");
+        ((SpigotDisconnectHandler) disconnectContext.handler())
+                .writeAndClose(disconnectContext, response, disconnectContext.voidPromise());
     }
 
     /**
@@ -75,10 +175,22 @@ final class SpigotDisconnectHandler extends ChannelOutboundHandlerAdapter {
      * @param message terminal packet whose ownership passes to the pipeline
      * @param promise original send completion, retaining the actual packet write outcome
      */
-    static void writeAndClose(
+    private void writeAndClose(
             final ChannelHandlerContext context,
             final Object message,
             final ChannelPromise promise) {
+        if (GracefulCloseHandler.isApplicationClosing(context.channel())) {
+            ReferenceCountUtil.release(message);
+            if (!promise.isVoid()) {
+                // A duplicate may also carry Minecraft's blocking disconnect callback.
+                context.channel()
+                        .closeFuture()
+                        .addListener(closed -> promise.tryFailure(new ClosedChannelException()));
+            }
+            return;
+        }
+
+        GracefulCloseHandler.markApplicationClosing(context.channel());
         ChannelPromise written = context.newPromise();
         context.writeAndFlush(message, written)
                 .addListener(sent ->

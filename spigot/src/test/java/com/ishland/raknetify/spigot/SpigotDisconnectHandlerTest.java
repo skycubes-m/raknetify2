@@ -27,16 +27,24 @@ package com.ishland.raknetify.spigot;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.ishland.raknetify.common.connection.GracefulCloseHandler;
+
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelDuplexHandler;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.BlockingOperationException;
 
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
+import java.nio.channels.ClosedChannelException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -70,7 +78,8 @@ class SpigotDisconnectHandlerTest {
     @Test
     void terminalWriteClosesBeforeNativeCallback() {
         DelayedClose close = new DelayedClose();
-        EmbeddedChannel channel = new EmbeddedChannel(close, new TerminalWrite());
+        EmbeddedChannel channel =
+                new EmbeddedChannel(close, new SpigotDisconnectHandler(message -> true));
         AtomicReference<Throwable> failure = new AtomicReference<>();
         try {
             ChannelPromise sent = nativeCallback(channel, failure);
@@ -98,7 +107,10 @@ class SpigotDisconnectHandlerTest {
         DelayedClose close = new DelayedClose();
         IllegalStateException cause = new IllegalStateException("fixture write failure");
         EmbeddedChannel channel =
-                new EmbeddedChannel(close, new FailedWrite(cause), new TerminalWrite());
+                new EmbeddedChannel(
+                        close,
+                        new FailedWrite(cause),
+                        new SpigotDisconnectHandler(message -> true));
         var bytes = Unpooled.buffer().writeByte(42);
         try {
             ChannelPromise sent = channel.newPromise();
@@ -140,6 +152,146 @@ class SpigotDisconnectHandlerTest {
         }
     }
 
+    /** A terminal packet gates repeated sends and buffered input without blocking the drain. */
+    @Test
+    void closingRejectsLateWritesAndOnlySendsOneTerminalPacket() {
+        var close = new DelayedClose();
+        var errorCount = new AtomicInteger();
+        var channel =
+                new EmbeddedChannel(
+                        close,
+                        new SpigotDisconnectHandler(message -> message instanceof TerminalPacket),
+                        new ErrorCounter(errorCount));
+        var packet = new TerminalPacket();
+        try {
+            var first = channel.newPromise();
+            assertSame(first, channel.writeAndFlush(packet, first));
+            assertSame(packet, channel.readOutbound());
+            assertFalse(first.isDone());
+
+            var duplicate = channel.newPromise();
+            assertSame(duplicate, channel.writeAndFlush(new TerminalPacket(), duplicate));
+            assertFalse(duplicate.isDone());
+            assertEquals(1, close.calls);
+
+            var inbound = Unpooled.buffer().writeByte(1);
+            assertFalse(channel.writeInbound(inbound));
+            assertEquals(0, inbound.refCnt());
+            for (int i = 0; i < 32; i++) {
+                var late = Unpooled.buffer().writeByte(i);
+                var write =
+                        channel.newPromise()
+                                .addListener(ChannelFutureListener.FIRE_EXCEPTION_ON_FAILURE);
+                assertSame(write, channel.writeAndFlush(late, write));
+                assertInstanceOf(ClosedChannelException.class, write.cause());
+                assertEquals(0, late.refCnt());
+            }
+            assertNull(channel.readOutbound());
+            assertEquals(0, errorCount.get());
+
+            close.finish();
+            assertTrue(first.isSuccess());
+            assertInstanceOf(ClosedChannelException.class, duplicate.cause());
+            assertFalse(channel.isOpen());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    /**
+     * A direct close gates traffic, but does not hide unrelated errors from the native listener.
+     */
+    @Test
+    void onlyExpectedClosedChannelFailuresAreSuppressed() {
+        var close = new DelayedClose();
+        var errors = new AtomicInteger();
+        var channel =
+                new EmbeddedChannel(close, new SpigotDisconnectHandler(), new ErrorCounter(errors));
+        try {
+            channel.pipeline().fireExceptionCaught(new ClosedChannelException());
+            assertEquals(1, errors.get());
+            assertFalse(channel.close().isDone());
+            channel.pipeline().fireExceptionCaught(new ClosedChannelException());
+            assertEquals(1, errors.get());
+            channel.pipeline().fireExceptionCaught(new IllegalStateException("unexpected"));
+            assertEquals(2, errors.get());
+            close.finish();
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    /**
+     * A transport-initiated close must gate the native handler while acknowledgement is pending.
+     */
+    @Test
+    void transportCloseDoesNotReportExpectedWriteFailuresToMinecraft() {
+        var acknowledgement = new AtomicReference<@Nullable ChannelPromise>();
+        var transport =
+                new ChannelOutboundHandlerAdapter() {
+                    @Override
+                    public void write(
+                            final ChannelHandlerContext ctx,
+                            final Object message,
+                            final ChannelPromise promise) {
+                        ReferenceCountUtil.release(message);
+                        acknowledgement.set(promise);
+                    }
+                };
+        var lower = new ChannelDuplexHandler();
+        var errors = new AtomicInteger();
+        var channel =
+                new EmbeddedChannel(
+                        transport,
+                        new GracefulCloseHandler(),
+                        lower,
+                        new SpigotDisconnectHandler(),
+                        new ErrorCounter(errors));
+        try {
+            var pending = channel.writeAndFlush(Unpooled.buffer().writeByte(1));
+            var close = channel.pipeline().context(lower).close();
+            assertTrue(channel.isOpen());
+            assertFalse(close.isDone());
+            assertFalse(pending.isDone());
+
+            var late = Unpooled.buffer().writeByte(2);
+            var rejected =
+                    channel.newPromise()
+                            .addListener(ChannelFutureListener.FIRE_EXCEPTION_ON_FAILURE);
+            assertSame(rejected, channel.writeAndFlush(late, rejected));
+            assertInstanceOf(ClosedChannelException.class, rejected.cause());
+            assertEquals(0, late.refCnt());
+            assertFalse(channel.writeInbound(Unpooled.buffer().writeByte(3)));
+            assertEquals(0, errors.get());
+            assertFalse(close.isDone());
+
+            var ack = java.util.Objects.requireNonNull(acknowledgement.get());
+            assertSame(ack, ack.setSuccess());
+            assertTrue(pending.isSuccess());
+            assertTrue(close.isSuccess());
+            assertFalse(channel.isOpen());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    /** Test terminal packet independent of any Minecraft packet implementation. */
+    private static final class TerminalPacket {}
+
+    /** Observes exceptions that would otherwise reach the server's native handler. */
+    private static final class ErrorCounter extends ChannelInboundHandlerAdapter {
+        private final AtomicInteger count;
+
+        private ErrorCounter(final AtomicInteger count) {
+            this.count = count;
+        }
+
+        @Override
+        public void exceptionCaught(final ChannelHandlerContext context, final Throwable cause) {
+            count.incrementAndGet();
+        }
+    }
+
     /**
      * Models the native connection's open-channel check followed by a blocking close on its send
      * callback.
@@ -175,6 +327,8 @@ class SpigotDisconnectHandlerTest {
         /** Original close completion that remains pending until finish is called. */
         private @org.jspecify.annotations.Nullable ChannelPromise promise;
 
+        private int calls;
+
         /**
          * Retains one asynchronous close while allowing repeated closes after completion to finish
          * normally.
@@ -188,6 +342,7 @@ class SpigotDisconnectHandlerTest {
                 assertTrue(context.close(promise).isSuccess());
                 return;
             }
+            this.calls++;
             this.context = context;
             this.promise = promise;
         }
@@ -202,27 +357,6 @@ class SpigotDisconnectHandlerTest {
                                     java.util.Objects.requireNonNull(
                                             promise, "No pending close promise"))
                             .isSuccess());
-        }
-    }
-
-    /**
-     * Routes synthetic payload bytes through the same terminal-write implementation used for native
-     * packets.
-     */
-    private static final class TerminalWrite extends ChannelDuplexHandler {
-        /**
-         * Exercises the close sequencing without bundling a fake Minecraft packet class.
-         *
-         * @param context outbound fixture context
-         * @param message owned synthetic packet bytes
-         * @param promise original native completion callback
-         */
-        @Override
-        public void write(
-                final ChannelHandlerContext context,
-                final Object message,
-                final ChannelPromise promise) {
-            SpigotDisconnectHandler.writeAndClose(context, message, promise);
         }
     }
 
