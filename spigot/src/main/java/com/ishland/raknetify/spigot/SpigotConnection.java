@@ -90,6 +90,8 @@ final class SpigotConnection {
         pipeline.addBefore("packet_handler", "raknetify-spigot-packets", packets);
         pipeline.addBefore(
                 "packet_handler", "raknetify-spigot-disconnect", new SpigotDisconnectHandler());
+        pipeline.addBefore(
+                "packet_handler", "raknetify-spigot-status-ping", new SpigotStatusPingHandler());
         installPlayRoutes(channel, packets::isPlaying);
     }
 
