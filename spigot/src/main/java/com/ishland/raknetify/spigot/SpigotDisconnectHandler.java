@@ -190,8 +190,8 @@ final class SpigotDisconnectHandler extends ChannelDuplexHandler {
             return;
         }
 
-        GracefulCloseHandler.markApplicationClosing(context.channel());
         ChannelPromise written = context.newPromise();
+        GracefulCloseHandler.startTerminalWrite(written);
         context.writeAndFlush(message, written)
                 .addListener(sent ->
                         context.channel()

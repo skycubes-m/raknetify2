@@ -59,6 +59,28 @@ public final class GracefulCloseHandler extends ChannelDuplexHandler {
     }
 
     /**
+     * Closes the application gate and reserves the already accepted terminal write. A bundle fence
+     * can hold it above this handler until the last outstanding transport ACK arrives. Reserve it
+     * before encoding so the same close deadline covers both queuing and delivery.
+     *
+     * @param terminal private write promise owned by the application disconnect gate
+     */
+    public static void startTerminalWrite(final ChannelPromise terminal) {
+        Channel channel = terminal.channel();
+        markApplicationClosing(channel);
+        var context = channel.pipeline().context(GracefulCloseHandler.class);
+        if (context != null) {
+            var drain = (GracefulCloseHandler) context.handler();
+            drain.queuedTerminal = terminal;
+            drain.pendingWrites++;
+            terminal.addListener(result -> {
+                drain.queuedTerminal = null;
+                drain.writeCompleted(context);
+            });
+        }
+    }
+
+    /**
      * Checks whether either the transport or the application has begun terminal shutdown.
      *
      * @param channel application channel shared by the pipeline handlers
@@ -74,7 +96,10 @@ public final class GracefulCloseHandler extends ChannelDuplexHandler {
     /** Application promises still waiting for transport completion on this channel's event loop. */
     private int pendingWrites;
 
-    /** First close request owns completion and causes subsequent writes to be rejected. */
+    /** Terminal write still held above the transport, while new application writes are gated. */
+    private @Nullable ChannelPromise queuedTerminal;
+
+    /** First close request owns completion and sets the sole drain deadline. */
     private @Nullable ChannelPromise closingPromise;
 
     /**
@@ -118,10 +143,15 @@ public final class GracefulCloseHandler extends ChannelDuplexHandler {
             final ChannelHandlerContext context,
             final Object message,
             final ChannelPromise promise) {
-        if (this.closingPromise != null) {
+        // The application gate has already rejected new packets. Allow its accepted prefix to
+        // leave the upper queues only until the terminal write reaches us or the deadline wins.
+        if (this.closingPromise != null && (this.closeForwarded || this.queuedTerminal == null)) {
             ReferenceCountUtil.release(message);
             promise.tryFailure(new ClosedChannelException());
             return;
+        }
+        if (promise.equals(this.queuedTerminal)) {
+            this.queuedTerminal = null;
         }
         ChannelPromise tracked = promise.unvoid();
         this.pendingWrites++;
