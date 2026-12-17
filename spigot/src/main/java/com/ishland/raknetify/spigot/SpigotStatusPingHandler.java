@@ -51,9 +51,6 @@ final class SpigotStatusPingHandler extends ChannelInboundHandlerAdapter {
     /** Resolves the native packet and protocol, independently of the transport close sequence. */
     private final StatusReply reply;
 
-    /** Stops delivering buffered input once the last response has been sent. */
-    private boolean closing;
-
     /** Retains native status selection on the live pipeline. */
     SpigotStatusPingHandler() {
         this(SpigotStatusPingHandler::statusReply);
@@ -78,10 +75,6 @@ final class SpigotStatusPingHandler extends ChannelInboundHandlerAdapter {
     @Override
     public void channelRead(final ChannelHandlerContext context, final Object message)
             throws ReflectiveOperationException {
-        if (closing) {
-            ReferenceCountUtil.release(message);
-            return;
-        }
         final Object response;
         try {
             response = reply.create(context, message);
@@ -93,9 +86,8 @@ final class SpigotStatusPingHandler extends ChannelInboundHandlerAdapter {
             context.fireChannelRead(message);
             return;
         }
-        closing = true;
         ReferenceCountUtil.release(message);
-        SpigotDisconnectHandler.writeAndClose(context, response, context.voidPromise());
+        SpigotDisconnectHandler.closeAfterStatusReply(context, response);
     }
 
     /**

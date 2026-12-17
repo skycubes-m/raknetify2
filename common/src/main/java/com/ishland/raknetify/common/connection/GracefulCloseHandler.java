@@ -25,9 +25,11 @@
 
 package com.ishland.raknetify.common.connection;
 
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import io.netty.util.AttributeKey;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.ScheduledFuture;
 
@@ -42,13 +44,62 @@ import java.util.concurrent.TimeUnit;
  */
 public final class GracefulCloseHandler extends ChannelDuplexHandler {
 
+    /** Shared by shutdown initiators on one application channel, not the UDP listener. */
+    private static final AttributeKey<Boolean> APPLICATION_CLOSING =
+            AttributeKey.valueOf(GracefulCloseHandler.class, "applicationClosing");
+
+    /**
+     * Announces terminal shutdown before failing application writes or starting transport drain.
+     * This does not start the transport close or change the drain deadline.
+     *
+     * @param channel application channel whose remaining traffic should be rejected
+     */
+    public static void markApplicationClosing(final Channel channel) {
+        channel.attr(APPLICATION_CLOSING).set(Boolean.TRUE);
+    }
+
+    /**
+     * Closes the application gate and reserves the already accepted terminal write. A bundle fence
+     * can hold it above this handler until the last outstanding transport ACK arrives. Reserve it
+     * before encoding so the same close deadline covers both queuing and delivery.
+     *
+     * @param terminal private write promise owned by the application disconnect gate
+     */
+    public static void startTerminalWrite(final ChannelPromise terminal) {
+        Channel channel = terminal.channel();
+        markApplicationClosing(channel);
+        var context = channel.pipeline().context(GracefulCloseHandler.class);
+        if (context != null) {
+            var drain = (GracefulCloseHandler) context.handler();
+            drain.queuedTerminal = terminal;
+            drain.pendingWrites++;
+            terminal.addListener(result -> {
+                drain.queuedTerminal = null;
+                drain.writeCompleted(context);
+            });
+        }
+    }
+
+    /**
+     * Checks whether either the transport or the application has begun terminal shutdown.
+     *
+     * @param channel application channel shared by the pipeline handlers
+     * @return whether no further application packets should be accepted
+     */
+    public static boolean isApplicationClosing(final Channel channel) {
+        return Boolean.TRUE.equals(channel.attr(APPLICATION_CLOSING).get());
+    }
+
     /** Maximum extra drain time before the existing transport close procedure takes over. */
     private final long timeoutNanos;
 
     /** Application promises still waiting for transport completion on this channel's event loop. */
     private int pendingWrites;
 
-    /** First close request owns completion and causes subsequent writes to be rejected. */
+    /** Terminal write still held above the transport, while new application writes are gated. */
+    private @Nullable ChannelPromise queuedTerminal;
+
+    /** First close request owns completion and sets the sole drain deadline. */
     private @Nullable ChannelPromise closingPromise;
 
     /**
@@ -92,10 +143,15 @@ public final class GracefulCloseHandler extends ChannelDuplexHandler {
             final ChannelHandlerContext context,
             final Object message,
             final ChannelPromise promise) {
-        if (this.closingPromise != null) {
+        // The application gate has already rejected new packets. Allow its accepted prefix to
+        // leave the upper queues only until the terminal write reaches us or the deadline wins.
+        if (this.closingPromise != null && (this.closeForwarded || this.queuedTerminal == null)) {
             ReferenceCountUtil.release(message);
             promise.tryFailure(new ClosedChannelException());
             return;
+        }
+        if (promise.equals(this.queuedTerminal)) {
+            this.queuedTerminal = null;
         }
         ChannelPromise tracked = promise.unvoid();
         this.pendingWrites++;
@@ -124,6 +180,7 @@ public final class GracefulCloseHandler extends ChannelDuplexHandler {
      */
     @Override
     public void close(final ChannelHandlerContext context, final ChannelPromise promise) {
+        markApplicationClosing(context.channel());
         if (this.closingPromise != null) {
             relayClose(promise);
             return;
@@ -189,6 +246,7 @@ public final class GracefulCloseHandler extends ChannelDuplexHandler {
      */
     @Override
     public void channelInactive(final ChannelHandlerContext context) {
+        markApplicationClosing(context.channel());
         if (this.closingPromise != null) {
             finishClose(context);
         } else {

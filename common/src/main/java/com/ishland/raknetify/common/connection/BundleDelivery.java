@@ -468,6 +468,8 @@ final class BundleDelivery extends ChannelDuplexHandler {
      * @param failure cause propagated to held writes
      */
     private void abort(final ChannelHandlerContext ctx, final Throwable failure) {
+        // Promise listeners can re-enter the native packet pipeline synchronously.
+        GracefulCloseHandler.markApplicationClosing(ctx.channel());
         discard(failure);
         ctx.close().addListener(ChannelFutureListener.FIRE_EXCEPTION_ON_FAILURE);
     }
@@ -499,6 +501,7 @@ final class BundleDelivery extends ChannelDuplexHandler {
      */
     @Override
     public void channelInactive(final ChannelHandlerContext ctx) {
+        GracefulCloseHandler.markApplicationClosing(ctx.channel());
         discard(new ClosedChannelException());
         ctx.fireChannelInactive();
     }

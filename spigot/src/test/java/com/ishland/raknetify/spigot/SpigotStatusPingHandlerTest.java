@@ -53,6 +53,7 @@ class SpigotStatusPingHandlerTest {
                 new EmbeddedChannel(
                         transport,
                         new GracefulCloseHandler(),
+                        new SpigotDisconnectHandler(),
                         new SpigotStatusPingHandler(
                                 (context, msg) -> Objects.equals(msg, statusPing) ? pong : null));
         try {

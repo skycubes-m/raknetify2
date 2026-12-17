@@ -194,6 +194,58 @@ class BundleTransportTest {
     }
 
     /**
+     * A terminal write queued behind a mixed bundle gets the original drain budget, never a second
+     * timeout. A late bundle acknowledgement cannot reopen an expired channel.
+     *
+     * @param expire whether the deadline expires before the bundle acknowledgement
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void closeDrainsQueuedTerminalWrite(final boolean expire) {
+        var server = server(true);
+        var receipts = new Receipts();
+        var drain = expire ? new GracefulCloseHandler(0) : new GracefulCloseHandler();
+        server.pipeline().addFirst(receipts, drain);
+        try {
+            for (int id : new int[] {0, 2, 7, 0}) {
+                assertFalse(server.writeAndFlush(Unpooled.buffer(1).writeByte(id)).isDone());
+            }
+            FrameData group = server.readOutbound();
+            try {
+                assertEquals(BundleWire.MIXED, group.getPacketId());
+            } finally {
+                group.release();
+            }
+            var bundle = receipts.pending.removeFirst();
+            var terminal = server.newPromise();
+            GracefulCloseHandler.startTerminalWrite(terminal);
+            assertFalse(server.writeAndFlush(Unpooled.buffer(1).writeByte(3), terminal).isDone());
+            assertNull(server.readOutbound());
+            var close = server.pipeline().close();
+            if (expire) {
+                server.runScheduledPendingTasks();
+                assertTrue(close.isSuccess());
+                assertInstanceOf(java.nio.channels.ClosedChannelException.class, terminal.cause());
+                bundle.setSuccess();
+                assertNull(server.readOutbound());
+            } else {
+                assertFalse(close.isDone());
+                bundle.setSuccess();
+                assertTrue(server.isOpen());
+                assertFalse(terminal.isDone());
+                assertOutboundPayload(server, 3, 3);
+                receipts.pending.removeFirst().setSuccess();
+                assertTrue(terminal.isSuccess());
+                assertTrue(close.isSuccess());
+            }
+            assertFalse(server.isOpen());
+            assertTrue(receipts.pending.isEmpty());
+        } finally {
+            server.finishAndReleaseAll();
+        }
+    }
+
+    /**
      * A mod boundary survives frame replacement by authenticated encryption.
      *
      * @param encrypted whether the actual frame encryption handlers replace outbound frames
@@ -458,8 +510,16 @@ class BundleTransportTest {
             }
             assertEquals(submitted, server.outboundMessages().size());
             assertTrue(writes.stream().noneMatch(io.netty.channel.ChannelFuture::isDone));
+            var closedWhenPendingWriteFailed = new java.util.concurrent.atomic.AtomicBoolean();
+            var observed = writes.get(writes.size() - 1);
+            assertSame(
+                    observed,
+                    observed.addListener(result ->
+                            closedWhenPendingWriteFailed.set(
+                                    GracefulCloseHandler.isApplicationClosing(server))));
             var failure = new java.io.IOException("Missing fenced frame");
             missing.setFailure(failure);
+            assertTrue(closedWhenPendingWriteFailed.get());
             writes.forEach(write -> assertSame(failure, write.cause()));
             assertFalse(server.isActive());
         } finally {
@@ -615,7 +675,7 @@ class BundleTransportTest {
             if (overflow) {
                 var large = Unpooled.buffer(4 * 1024 * 1024);
                 large.writeByte(2).writeZero(large.writableBytes());
-                server.writeAndFlush(large);
+                assertFalse(server.writeAndFlush(large).isDone());
             } else {
                 server.advanceTimeBy(3, java.util.concurrent.TimeUnit.SECONDS);
                 server.runScheduledPendingTasks();
@@ -691,7 +751,7 @@ class BundleTransportTest {
 
             var original = server.newPromise();
             var marked = new PlayLivenessWrite(server.pipeline().context(codec), original);
-            server.writeAndFlush(Unpooled.buffer(1).writeByte(4), marked);
+            assertFalse(server.writeAndFlush(Unpooled.buffer(1).writeByte(4), marked).isDone());
             assertNull(server.readOutbound());
             assertFalse(original.isDone());
 
@@ -788,7 +848,7 @@ class BundleTransportTest {
 
             final var original = server.newPromise();
             final var marked = new PlayLivenessWrite(server.pipeline().context(codec), original);
-            server.writeAndFlush(Unpooled.buffer(1).writeByte(4), marked);
+            assertFalse(server.writeAndFlush(Unpooled.buffer(1).writeByte(4), marked).isDone());
             FrameData control = server.readOutbound();
             assertNotNull(control);
             try {
