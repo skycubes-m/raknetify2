@@ -28,6 +28,7 @@ package com.ishland.raknetify.spigot;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.ishland.raknetify.common.connection.GracefulCloseHandler;
+import com.ishland.raknetify.common.connection.SynchronizationLayer;
 
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelDuplexHandler;
@@ -40,10 +41,17 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.BlockingOperationException;
 
+import net.minecraft.network.protocol.game.ClientboundLoginPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
+
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.channels.ClosedChannelException;
+import java.security.GeneralSecurityException;
+import java.security.KeyPairGenerator;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -269,6 +277,54 @@ class SpigotDisconnectHandlerTest {
             assertSame(ack, ack.setSuccess());
             assertTrue(pending.isSuccess());
             assertTrue(close.isSuccess());
+            assertFalse(channel.isOpen());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    /**
+     * The packet observer runs before the inbound disconnect gate. A dropped load notification or a
+     * close started by the native listener must not restart multichannel negotiation.
+     *
+     * @param alreadyClosing whether the close precedes delivery or begins inside the listener
+     * @throws GeneralSecurityException if the fixture key cannot be generated
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void closePreventsLatePromotion(final boolean alreadyClosing) throws GeneralSecurityException {
+        var key = KeyPairGenerator.getInstance("RSA").generateKeyPair().getPrivate();
+        var cipher = new SpigotCipherState(key);
+        var close = new DelayedClose();
+        var delivered = new AtomicInteger();
+        var listener =
+                new ChannelInboundHandlerAdapter() {
+                    @Override
+                    public void channelRead(final ChannelHandlerContext ctx, final Object msg) {
+                        delivered.incrementAndGet();
+                        ctx.close().addListener(ChannelFutureListener.FIRE_EXCEPTION_ON_FAILURE);
+                    }
+                };
+        var channel =
+                new EmbeddedChannel(
+                        close,
+                        new SpigotPacketHandler(cipher, new SpigotTransportGuard(cipher)),
+                        new SpigotDisconnectHandler(),
+                        listener);
+        try {
+            var login = new ClientboundLoginPacket();
+            assertTrue(channel.writeOutbound(login));
+            assertSame(SynchronizationLayer.SYNC_REQUEST_OBJECT, channel.readOutbound());
+            assertSame(login, channel.readOutbound());
+            if (alreadyClosing) {
+                assertFalse(channel.close().isDone());
+            }
+            assertFalse(channel.writeInbound(new ServerboundPlayerLoadedPacket()));
+            assertEquals(alreadyClosing ? 0 : 1, delivered.get());
+            assertTrue(channel.isOpen());
+            assertEquals(1, close.calls);
+            assertNull(channel.readOutbound(), "unexpected multichannel promotion while closing");
+            close.finish();
             assertFalse(channel.isOpen());
         } finally {
             channel.finishAndReleaseAll();

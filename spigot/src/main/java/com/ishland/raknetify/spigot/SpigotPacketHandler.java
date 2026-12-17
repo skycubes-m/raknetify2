@@ -25,6 +25,7 @@
 
 package com.ishland.raknetify.spigot;
 
+import com.ishland.raknetify.common.connection.GracefulCloseHandler;
 import com.ishland.raknetify.common.connection.PlayLivenessWrite;
 import com.ishland.raknetify.common.connection.RakNetSimpleMultiChannelCodec;
 import com.ishland.raknetify.common.connection.SynchronizationLayer;
@@ -88,6 +89,11 @@ final class SpigotPacketHandler extends ChannelDuplexHandler {
             cipher.capture(msg);
         }
         ctx.fireChannelRead(msg);
+        // The disconnect gate may have consumed this packet, or the native listener may have
+        // initiated a close while handling it. Neither case should restart channel negotiation.
+        if (GracefulCloseHandler.isApplicationClosing(ctx.channel())) {
+            return;
+        }
         guard.refresh(ctx.pipeline());
         if (awaitingPlayerLoaded
                 && play
