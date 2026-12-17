@@ -27,9 +27,13 @@ package com.ishland.raknetify.spigot;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.ishland.raknetify.common.connection.PlayLivenessWrite;
 import com.ishland.raknetify.common.connection.RakNetSimpleMultiChannelCodec;
 import com.ishland.raknetify.common.connection.SynchronizationLayer;
 
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
 
 import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
@@ -37,12 +41,15 @@ import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
 import net.minecraft.network.protocol.game.ClientboundStartConfigurationPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
+import net.minecraft.network.protocol.ping.ClientboundPongResponsePacket;
 import net.minecraft.network.protocol.ping.ServerboundPingRequestPacket;
 
 import org.junit.jupiter.api.Test;
 
 import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
@@ -110,7 +117,7 @@ class SpigotJoinDebugPingTest {
     }
 
     /**
-     * Resumes probes without a loaded packet; quiet expiry must not start multichannel.
+     * Resumes probes at the deadline, but keeps pongs ordered until the loaded packet arrives.
      *
      * @throws NoSuchAlgorithmException if the JDK lacks the server key algorithm
      */
@@ -120,6 +127,8 @@ class SpigotJoinDebugPingTest {
         var channel = connection(clock::get);
         try {
             beginWorldLoad(channel, new ClientboundLoginPacket());
+            var routes = new PongRoutes();
+            channel.pipeline().addFirst(routes);
             clock.set(TimeUnit.SECONDS.toNanos(3) - 1);
             assertFalse(channel.writeInbound(new ServerboundPingRequestPacket(1)));
             clock.incrementAndGet();
@@ -127,6 +136,15 @@ class SpigotJoinDebugPingTest {
             assertTrue(channel.writeInbound(resumed));
             assertSame(resumed, channel.readInbound());
             assertNull(channel.readOutbound());
+            var ordered = new ClientboundPongResponsePacket(resumed.time());
+            assertTrue(channel.writeOutbound(ordered));
+            assertSame(ordered, channel.readOutbound());
+
+            finishWorldLoad(channel);
+            var active = new ClientboundPongResponsePacket(3);
+            assertTrue(channel.writeOutbound(active));
+            assertSame(active, channel.readOutbound());
+            assertEquals(List.of(false, true), routes.independent);
         } finally {
             channel.finishAndReleaseAll();
         }
@@ -163,6 +181,30 @@ class SpigotJoinDebugPingTest {
             assertNull(channel.readOutbound());
         } finally {
             channel.finishAndReleaseAll();
+        }
+    }
+
+    /** Records whether each native pong can bypass the ordered channel before encoding. */
+    private static final class PongRoutes extends ChannelOutboundHandlerAdapter {
+        /** One routing decision per outbound diagnostic reply, in send order. */
+        private final List<Boolean> independent = new ArrayList<>();
+
+        /**
+         * Observes the actual promise passed downstream without replacing it.
+         *
+         * @param ctx observer context before the plugin's packet handler
+         * @param msg outgoing packet or control marker
+         * @param promise completion carrying any play liveness marker
+         * @throws Exception if the downstream write fails
+         */
+        @Override
+        public void write(
+                final ChannelHandlerContext ctx, final Object msg, final ChannelPromise promise)
+                throws Exception {
+            if (msg instanceof ClientboundPongResponsePacket) {
+                independent.add(promise instanceof PlayLivenessWrite);
+            }
+            super.write(ctx, msg, promise);
         }
     }
 
